@@ -1,0 +1,268 @@
+export type SceneMode = "single" | "xhs" | "compare";
+
+export type AspectRatioId = "16:9" | "3:4" | "4:3" | "1:1";
+
+export type FrameStyleId = "macos" | "glass" | "browser" | "minimal";
+
+export type TiltPresetId = "flat" | "left" | "right" | "hero";
+
+export type HighlightColorId = "mint" | "lemon" | "blush" | "sky";
+
+export type SampleId = "workspace" | "analytics" | "terminal" | "mobile";
+
+export interface BackdropPreset {
+  id: string;
+  name: string;
+  cssPreview: string;
+  stops: [string, string, string];
+  angleDeg: number;
+  meshOrbs?: Array<{ x: number; y: number; r: number; color: string }>;
+  pattern?: "none" | "dots" | "grid";
+  isDark: boolean;
+}
+
+export interface AspectSpec {
+  id: AspectRatioId;
+  label: string;
+  shortLabel: string;
+  width: number;
+  height: number;
+}
+
+export interface BlurSpot {
+  id: string;
+  /** Normalized 0..1 coordinates inside the canvas */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  kind: "blur" | "spotlight";
+}
+
+export interface StudioState {
+  mode: SceneMode;
+  aspect: AspectRatioId;
+  backdropId: string;
+  frame: FrameStyleId;
+  tilt: TiltPresetId;
+  padding: number; // 28..140
+  radius: number; // 0..32
+  shadow: number; // 0..100
+  scale: number; // 75..108
+  showHeader: boolean;
+  eyebrow: string;
+  headline: string;
+  highlightWord: string;
+  highlightColor: HighlightColorId;
+  subtitle: string;
+  watermark: string;
+  showWatermark: boolean;
+  browserUrl: string;
+  compareSplit: number; // 15..85
+  compareLeftLabel: string;
+  compareRightLabel: string;
+  sampleId: SampleId;
+  annotations: BlurSpot[];
+}
+
+export const ASPECT_SPECS: AspectSpec[] = [
+  { id: "16:9", label: "16:9 演示宽屏", shortLabel: "16:9", width: 1600, height: 900 },
+  { id: "3:4", label: "3:4 小红书封面", shortLabel: "3:4", width: 1200, height: 1600 },
+  { id: "4:3", label: "4:3 产品展示", shortLabel: "4:3", width: 1440, height: 1080 },
+  { id: "1:1", label: "1:1 社交方图", shortLabel: "1:1", width: 1280, height: 1280 },
+];
+
+export const HIGHLIGHT_COLORS: Record<HighlightColorId, { label: string; fill: string; swatch: string }> = {
+  mint: { label: "荧光青", fill: "#B7F7B0", swatch: "#86EFAC" },
+  lemon: { label: "柔光黄", fill: "#FEF08A", swatch: "#FDE047" },
+  blush: { label: "樱花粉", fill: "#FBCFE8", swatch: "#F9A8D4" },
+  sky: { label: "晴空蓝", fill: "#BAE6FD", swatch: "#7DD3FC" },
+};
+
+export const BACKDROPS: BackdropPreset[] = [
+  {
+    id: "apple-dawn",
+    name: "晨曦极光",
+    cssPreview: "radial-gradient(circle at 20% 20%, #7DD3FC 0%, transparent 55%), radial-gradient(circle at 82% 75%, #FDBA74 0%, transparent 55%), linear-gradient(135deg, #E0F2FE 0%, #FFF7ED 100%)",
+    stops: ["#D9F0FF", "#F2F7FF", "#FFEBD6"],
+    angleDeg: 135,
+    meshOrbs: [
+      { x: 0.18, y: 0.2, r: 0.52, color: "rgba(56, 189, 248, 0.36)" },
+      { x: 0.84, y: 0.78, r: 0.56, color: "rgba(251, 146, 60, 0.34)" },
+      { x: 0.52, y: 0.42, r: 0.42, color: "rgba(134, 239, 172, 0.24)" },
+    ],
+    pattern: "none",
+    isDark: false,
+  },
+  {
+    id: "aurora-mint",
+    name: "翡翠雾光",
+    cssPreview: "radial-gradient(circle at 22% 24%, #A7F3D0 0%, transparent 56%), linear-gradient(135deg, #ECFDF5 0%, #F0F9FF 100%)",
+    stops: ["#E6FBF1", "#F2FCF8", "#E9F4FF"],
+    angleDeg: 130,
+    meshOrbs: [
+      { x: 0.2, y: 0.22, r: 0.5, color: "rgba(52, 211, 153, 0.34)" },
+      { x: 0.82, y: 0.76, r: 0.48, color: "rgba(96, 165, 250, 0.22)" },
+    ],
+    pattern: "none",
+    isDark: false,
+  },
+  {
+    id: "editorial-paper",
+    name: "宣纸画廊",
+    cssPreview: "linear-gradient(145deg, #FAF7F0 0%, #EFE9DC 100%)",
+    stops: ["#FAF7F0", "#F5F0E4", "#EBE3D2"],
+    angleDeg: 145,
+    pattern: "dots",
+    isDark: false,
+  },
+  {
+    id: "obsidian-titanium",
+    name: "钛金暗夜",
+    cssPreview: "radial-gradient(circle at 75% 20%, #334155 0%, transparent 55%), linear-gradient(135deg, #0D1017 0%, #1B202C 100%)",
+    stops: ["#0C0F16", "#151923", "#202736"],
+    angleDeg: 135,
+    meshOrbs: [
+      { x: 0.78, y: 0.18, r: 0.5, color: "rgba(56, 189, 248, 0.20)" },
+      { x: 0.2, y: 0.85, r: 0.48, color: "rgba(16, 185, 129, 0.16)" },
+    ],
+    pattern: "grid",
+    isDark: true,
+  },
+  {
+    id: "peach-sunset",
+    name: "落日蜜桃",
+    cssPreview: "radial-gradient(circle at 80% 22%, #FDA4AF 0%, transparent 54%), linear-gradient(135deg, #FFF1F2 0%, #FEF3C7 100%)",
+    stops: ["#FFE4E6", "#FFF2E2", "#FEF3C7"],
+    angleDeg: 135,
+    meshOrbs: [
+      { x: 0.78, y: 0.22, r: 0.52, color: "rgba(251, 113, 133, 0.30)" },
+      { x: 0.22, y: 0.78, r: 0.5, color: "rgba(251, 191, 36, 0.28)" },
+    ],
+    pattern: "none",
+    isDark: false,
+  },
+  {
+    id: "kyoto-moss",
+    name: "京都深林",
+    cssPreview: "linear-gradient(135deg, #0B2F26 0%, #165B46 55%, #1E7A5E 100%)",
+    stops: ["#0A2921", "#134E3C", "#1F785B"],
+    angleDeg: 135,
+    meshOrbs: [
+      { x: 0.82, y: 0.2, r: 0.48, color: "rgba(110, 231, 183, 0.22)" },
+    ],
+    pattern: "dots",
+    isDark: true,
+  },
+  {
+    id: "cobalt-air",
+    name: "瑞士晴空",
+    cssPreview: "linear-gradient(135deg, #DBEAFE 0%, #EEF2FF 55%, #F8FAFC 100%)",
+    stops: ["#D5E8FF", "#EDF2FF", "#F8FAFC"],
+    angleDeg: 135,
+    meshOrbs: [
+      { x: 0.16, y: 0.8, r: 0.5, color: "rgba(59, 130, 246, 0.24)" },
+    ],
+    pattern: "grid",
+    isDark: false,
+  },
+  {
+    id: "sandstone",
+    name: "建筑砂岩",
+    cssPreview: "linear-gradient(145deg, #ECE5D8 0%, #F7F4EE 100%)",
+    stops: ["#E8E0D1", "#F2ECE2", "#FAF8F3"],
+    angleDeg: 145,
+    pattern: "none",
+    isDark: false,
+  },
+  {
+    id: "midnight-studio",
+    name: "午夜极客",
+    cssPreview: "radial-gradient(circle at 25% 20%, #1E40AF 0%, transparent 55%), linear-gradient(135deg, #090D16 0%, #111827 100%)",
+    stops: ["#080C14", "#0F172A", "#1E293B"],
+    angleDeg: 135,
+    meshOrbs: [
+      { x: 0.22, y: 0.22, r: 0.52, color: "rgba(59, 130, 246, 0.26)" },
+      { x: 0.8, y: 0.82, r: 0.45, color: "rgba(14, 165, 233, 0.20)" },
+    ],
+    pattern: "none",
+    isDark: true,
+  },
+  {
+    id: "rose-quartz",
+    name: "香槟蔷薇",
+    cssPreview: "linear-gradient(135deg, #FCE7F3 0%, #FFF5F5 60%, #FFEDD5 100%)",
+    stops: ["#FBE4F0", "#FFF4F6", "#FFEDD5"],
+    angleDeg: 135,
+    pattern: "none",
+    isDark: false,
+  },
+  {
+    id: "pure-gallery",
+    name: "极简白墙",
+    cssPreview: "linear-gradient(180deg, #F8FAFC 0%, #F1F5F9 100%)",
+    stops: ["#F8FAFC", "#F4F7FA", "#ECEFF4"],
+    angleDeg: 180,
+    pattern: "grid",
+    isDark: false,
+  },
+  {
+    id: "amber-glow",
+    name: "暖金胶片",
+    cssPreview: "linear-gradient(135deg, #FEF3C7 0%, #FDE68A 50%, #FED7AA 100%)",
+    stops: ["#FEF6D4", "#FDE79B", "#FED5A7"],
+    angleDeg: 135,
+    meshOrbs: [
+      { x: 0.8, y: 0.25, r: 0.48, color: "rgba(245, 158, 11, 0.24)" },
+    ],
+    pattern: "none",
+    isDark: false,
+  },
+];
+
+export const DEFAULT_STATE: StudioState = {
+  mode: "single",
+  aspect: "16:9",
+  backdropId: "apple-dawn",
+  frame: "macos",
+  tilt: "flat",
+  padding: 54,
+  radius: 18,
+  shadow: 74,
+  scale: 98,
+  showHeader: true,
+  eyebrow: "PRODUCT SHOWCASE · 2026",
+  headline: "让每一张产品截图，都像苹果发布会",
+  highlightWord: "苹果发布会",
+  highlightColor: "mint",
+  subtitle: "Ctrl+V 粘贴即成片 · 零水印 2× 高清导出 · 专为独立开发者与小红书创作者打造",
+  watermark: "Made with SnapStudio",
+  showWatermark: true,
+  browserUrl: "snapstudio.app/workspace",
+  compareSplit: 52,
+  compareLeftLabel: "原图 Demo",
+  compareRightLabel: "升级成品",
+  sampleId: "workspace",
+  annotations: [],
+};
+
+export function getAspectSpec(id: AspectRatioId): AspectSpec {
+  return ASPECT_SPECS.find((a) => a.id === id) || ASPECT_SPECS[0];
+}
+
+export function getBackdropPreset(id: string): BackdropPreset {
+  return BACKDROPS.find((b) => b.id === id) || BACKDROPS[0];
+}
+
+export type ExportFormat = "png" | "jpeg";
+
+export const QUALITY_PRESETS: Array<{ scale: number; label: string; buttonLabel: string }> = [
+  { scale: 1, label: "标准画质", buttonLabel: "保存标准图" },
+  { scale: 2, label: "高清推荐", buttonLabel: "保存高清图" },
+  { scale: 3, label: "4K 超清", buttonLabel: "保存超清图" },
+];
+
+export function formatExportFilename(mode: SceneMode, aspect: AspectRatioId, format: ExportFormat, dateStr: string): string {
+  const ext = format === "jpeg" ? "jpg" : "png";
+  return `SnapStudio-${mode}-${aspect.replace(":", "x")}-${dateStr}.${ext}`;
+}

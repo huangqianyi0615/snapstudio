@@ -1,0 +1,23 @@
+name: Rollback Auto-Update Channel
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "Known-good release tag to promote as latest (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Promote target release as latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ github.event.inputs.target_tag }}
+        run: |
+          gh release edit "${TARGET_TAG}" --latest
+          echo "Auto-update channel rolled back to ${TARGET_TAG}"

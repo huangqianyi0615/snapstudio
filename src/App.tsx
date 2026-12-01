@@ -1,0 +1,1511 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Camera,
+  Check,
+  CloudDownload,
+  Command,
+  Copy,
+  Download,
+  EyeOff,
+  Focus,
+  Image as ImageIcon,
+  Layers,
+  LayoutGrid,
+  Maximize2,
+  Minus,
+  Moon,
+  MousePointer2,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  SplitSquareHorizontal,
+  Sun,
+  Trash2,
+  Type,
+  Undo2,
+  Upload,
+  X,
+} from "lucide-react";
+import { UpdateCenterModal } from "./components/UpdateCenterModal";
+import {
+  ASPECT_SPECS,
+  AspectRatioId,
+  BACKDROPS,
+  BlurSpot,
+  DEFAULT_STATE,
+  ExportFormat,
+  FrameStyleId,
+  HIGHLIGHT_COLORS,
+  HighlightColorId,
+  QUALITY_PRESETS,
+  SampleId,
+  SceneMode,
+  StudioState,
+  TiltPresetId,
+  formatExportFilename,
+  getBackdropPreset,
+} from "./data/presets";
+import { computeExportDimensions, renderStudioCanvas } from "./engine/renderer";
+
+type InspectorTab = "style" | "copy" | "layout";
+type CanvasTool = "pointer" | "blur" | "spotlight";
+
+interface DraftRect {
+  startX: number;
+  startY: number;
+  curX: number;
+  curY: number;
+}
+
+interface PaletteAction {
+  id: string;
+  group: string;
+  label: string;
+  hint?: string;
+  run: () => void;
+}
+
+declare global {
+  interface Window {
+    showSaveFilePicker?: (options?: {
+      suggestedName?: string;
+      types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+    }) => Promise<{
+      name?: string;
+      createWritable: () => Promise<{
+        write: (data: Blob) => Promise<void>;
+        close: () => Promise<void>;
+      }>;
+    }>;
+    __TAURI__?: {
+      window?: {
+        getCurrentWindow: () => {
+          minimize: () => Promise<void>;
+          toggleMaximize: () => Promise<void>;
+          close: () => Promise<void>;
+          startDragging: () => Promise<void>;
+        };
+      };
+      updater?: {
+        check: () => Promise<{
+          version: string;
+          downloadAndInstall: (
+            cb?: (ev: { event: string; data?: { contentLength?: number; chunkLength?: number } }) => void
+          ) => Promise<void>;
+        } | null>;
+      };
+      process?: {
+        relaunch: () => Promise<void>;
+      };
+    };
+  }
+}
+
+const FRAME_OPTIONS: Array<{ id: FrameStyleId; label: string; desc: string }> = [
+  { id: "macos", label: "macOS 窗口", desc: "经典三色红绿灯" },
+  { id: "glass", label: "磨砂玻璃", desc: "苹果通透折射边框" },
+  { id: "browser", label: "浏览器框", desc: "带极简地址栏" },
+  { id: "minimal", label: "极简无框", desc: "纯圆角与深层阴影" },
+];
+
+const TILT_OPTIONS: Array<{ id: TiltPresetId; label: string }> = [
+  { id: "flat", label: "平视" },
+  { id: "left", label: "左轻倾" },
+  { id: "right", label: "右轻倾" },
+  { id: "hero", label: "发布会" },
+];
+
+const SAMPLE_OPTIONS: Array<{ id: SampleId; label: string; tag: string }> = [
+  { id: "workspace", label: "创意工作台", tag: "UI" },
+  { id: "analytics", label: "经营数据舱", tag: "SaaS" },
+  { id: "terminal", label: "发布流水线", tag: "Dev" },
+  { id: "mobile", label: "移动杂志卡", tag: "App" },
+];
+
+const APP_VERSION = "0.1.3";
+const GITHUB_REPO = "huangqianyi0615/snapstudio";
+
+function loadImageFromFile(file: File): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("无法读取该图片格式"));
+    };
+    img.src = url;
+  });
+}
+
+export default function App() {
+  const [state, setState] = useState<StudioState>(() => {
+    try {
+      const saved = localStorage.getItem("snapstudio_state_v1");
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<StudioState>;
+        return { ...DEFAULT_STATE, ...parsed };
+      }
+    } catch {
+      // ignore corrupted storage
+    }
+    return DEFAULT_STATE;
+  });
+
+  const [darkUi, setDarkUi] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("snapstudio_theme") === "dark";
+    } catch {
+      return false;
+    }
+  });
+
+  const [activeTab, setActiveTab] = useState<InspectorTab>("style");
+  const [tool, setTool] = useState<CanvasTool>("pointer");
+  const [exportScale, setExportScale] = useState<number>(2);
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("png");
+  const [saving, setSaving] = useState(false);
+  const [primaryImg, setPrimaryImg] = useState<HTMLImageElement | null>(null);
+  const [beforeImg, setBeforeImg] = useState<HTMLImageElement | null>(null);
+  const [primaryName, setPrimaryName] = useState<string>("");
+  const [beforeName, setBeforeName] = useState<string>("");
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [draftRect, setDraftRect] = useState<DraftRect | null>(null);
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [paletteIdx, setPaletteIdx] = useState(0);
+  const [updateState, setUpdateState] = useState<"idle" | "checking" | "available" | "downloading" | "latest" | "error">("idle");
+  const [availableVersion, setAvailableVersion] = useState<string>("");
+  const [downloadPercent, setDownloadPercent] = useState<number>(0);
+  const [updateError, setUpdateError] = useState<string>("");
+  const [updateCenterOpen, setUpdateCenterOpen] = useState<boolean>(false);
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const primaryInputRef = useRef<HTMLInputElement | null>(null);
+  const beforeInputRef = useRef<HTMLInputElement | null>(null);
+  const paletteInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const isTauri = typeof window !== "undefined" && Boolean(window.__TAURI__);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
+  }, []);
+
+  // Persist studio state & theme cleanly
+  useEffect(() => {
+    try {
+      localStorage.setItem("snapstudio_state_v1", JSON.stringify(state));
+    } catch {
+      // ignore quota errors
+    }
+  }, [state]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkUi) root.classList.add("dark");
+    else root.classList.remove("dark");
+    const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.content = darkUi ? "#0B0D12" : "#ECEFF4";
+    }
+    const iosStatusMeta = document.querySelector<HTMLMetaElement>('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (iosStatusMeta) {
+      iosStatusMeta.content = darkUi ? "black-translucent" : "default";
+    }
+    try {
+      localStorage.setItem("snapstudio_theme", darkUi ? "dark" : "light");
+    } catch {
+      // ignore
+    }
+  }, [darkUi]);
+
+  // Render live canvas on every state / image change
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    renderStudioCanvas(canvas, state, primaryImg, beforeImg, 1);
+  }, [state, primaryImg, beforeImg]);
+
+  const updateStateField = useCallback(<K extends keyof StudioState>(key: K, value: StudioState[K]) => {
+    setState((prev) => ({ ...prev, [key]: value }));
+  }, []);
+
+  const switchMode = useCallback(
+    (mode: SceneMode) => {
+      setTool("pointer");
+      setState((prev) => {
+        if (mode === "xhs") {
+          return {
+            ...prev,
+            mode,
+            aspect: "3:4",
+            backdropId: prev.backdropId === "obsidian-titanium" ? "editorial-paper" : prev.backdropId,
+            showHeader: true,
+            eyebrow: "小红书爆款工具笔记 · 2026",
+            headline: "告别土味 Demo，一键出片",
+            highlightWord: "一键出片",
+            highlightColor: "mint",
+            subtitle: "拖拽截图即可套入高级画框 · 支持隐私马赛克与 2× 高清导出",
+            padding: 64,
+            frame: "macos",
+          };
+        }
+        if (mode === "compare") {
+          return {
+            ...prev,
+            mode,
+            aspect: "16:9",
+            showHeader: true,
+            eyebrow: "BEFORE / AFTER · 视觉升级实拍",
+            headline: "从毛坯网页到专业桌面产品",
+            highlightWord: "专业桌面产品",
+            highlightColor: "lemon",
+            subtitle: "左右拖动中线即可直观对比改版前后的视觉质感",
+            frame: "macos",
+            tilt: "flat",
+          };
+        }
+        return {
+          ...prev,
+          mode: "single",
+          aspect: prev.aspect === "3:4" ? "16:9" : prev.aspect,
+          eyebrow: "PRODUCT SHOWCASE · 2026",
+          headline: "让每一张产品截图，都像苹果发布会",
+          highlightWord: "苹果发布会",
+          highlightColor: "mint",
+          subtitle: "Ctrl+V 粘贴即成片 · 零水印 2× 高清导出 · 专为独立开发者与创作者打造",
+        };
+      });
+    },
+    []
+  );
+
+  const handleFileImport = useCallback(
+    async (file: File, target: "primary" | "before" = "primary") => {
+      if (!file.type.startsWith("image/")) {
+        showToast("请拖入 PNG / JPG / WebP 图片文件");
+        return;
+      }
+      try {
+        const img = await loadImageFromFile(file);
+        if (target === "before") {
+          setBeforeImg(img);
+          setBeforeName(file.name);
+          showToast(`已载入对比原图：${file.name}`);
+        } else {
+          setPrimaryImg(img);
+          setPrimaryName(file.name);
+          showToast(`已载入截图：${file.name} (${img.naturalWidth}×${img.naturalHeight})`);
+        }
+      } catch {
+        showToast("图片解析失败，请换一张截图重试");
+      }
+    },
+    [showToast]
+  );
+
+  // Global Ctrl+V clipboard image paste & Ctrl+K command palette
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item.type.startsWith("image/")) {
+          const blob = item.getAsFile();
+          if (blob) {
+            e.preventDefault();
+            void handleFileImport(blob, "primary");
+          }
+          break;
+        }
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+        setPaletteQuery("");
+        setPaletteIdx(0);
+      } else if (e.key === "Escape") {
+        setPaletteOpen(false);
+        setTool("pointer");
+      }
+    };
+
+    window.addEventListener("paste", onPaste);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("paste", onPaste);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [handleFileImport]);
+
+  useEffect(() => {
+    if (paletteOpen) {
+      window.setTimeout(() => paletteInputRef.current?.focus(), 20);
+    }
+  }, [paletteOpen]);
+
+  const exportHighResCanvas = useCallback((): HTMLCanvasElement => {
+    const out = document.createElement("canvas");
+    renderStudioCanvas(out, state, primaryImg, beforeImg, exportScale);
+    return out;
+  }, [state, primaryImg, beforeImg, exportScale]);
+
+  const handleSaveImage = useCallback(async () => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const out = exportHighResCanvas();
+      const mime = exportFormat === "jpeg" ? "image/jpeg" : "image/png";
+      const quality = exportFormat === "jpeg" ? 0.92 : undefined;
+      const blob = await new Promise<Blob | null>((resolve) => out.toBlob(resolve, mime, quality));
+      if (!blob) {
+        showToast("图片生成失败，请重试");
+        return;
+      }
+      const stamp = new Date().toISOString().slice(0, 10);
+      const filename = formatExportFilename(state.mode, state.aspect, exportFormat, stamp);
+
+      // Native OS "Save As" dialog (works cleanly on Windows Tauri WebView2 / Edge / Chrome)
+      if (typeof window.showSaveFilePicker === "function") {
+        try {
+          const handle = await window.showSaveFilePicker({
+            suggestedName: filename,
+            types: [
+              exportFormat === "jpeg"
+                ? { description: "JPG 高清图片", accept: { "image/jpeg": [".jpg", ".jpeg"] } }
+                : { description: "PNG 无损高清图片", accept: { "image/png": [".png"] } },
+            ],
+          });
+          const writable = await handle.createWritable();
+          await writable.write(blob);
+          await writable.close();
+          showToast(`已保存图片：${handle.name || filename}（${out.width}×${out.height}）`);
+          return;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === "AbortError") {
+            return; // User cancelled Save As dialog
+          }
+          // Fall through cleanly to Blob download if picker blocked
+        }
+      }
+
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.download = filename;
+      a.href = objUrl;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 2500);
+      showToast(`已保存到「下载」文件夹：${filename}`);
+    } finally {
+      setSaving(false);
+    }
+  }, [saving, exportHighResCanvas, exportFormat, state.mode, state.aspect, showToast]);
+
+  const handleCopyPng = useCallback(async () => {
+    const out = exportHighResCanvas();
+    try {
+      const blob = await new Promise<Blob | null>((resolve) => out.toBlob(resolve, "image/png"));
+      if (blob && navigator.clipboard && "ClipboardItem" in window) {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        setCopied(true);
+        showToast("已复制高清图片，直接 Ctrl+V 可粘贴到微信/小红书");
+        window.setTimeout(() => setCopied(false), 1800);
+        return;
+      }
+      await handleSaveImage();
+    } catch {
+      await handleSaveImage();
+    }
+  }, [exportHighResCanvas, handleSaveImage, showToast]);
+
+  // Silent background update check on desktop launch so new versions surface automatically
+  useEffect(() => {
+    if (!isTauri || !window.__TAURI__?.updater) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        const update = await window.__TAURI__?.updater?.check();
+        if (update) {
+          setAvailableVersion(update.version);
+          setUpdateState("available");
+        }
+      } catch {
+        // silent on offline launch
+      }
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [isTauri]);
+
+  const handleReset = useCallback(() => {
+    setState(DEFAULT_STATE);
+    setPrimaryImg(null);
+    setBeforeImg(null);
+    setPrimaryName("");
+    setBeforeName("");
+    setTool("pointer");
+    showToast("已恢复默认工作室参数");
+  }, [showToast]);
+
+  const handleCheckUpdate = useCallback(async () => {
+    setUpdateError("");
+    if (!window.__TAURI__?.updater) {
+      setUpdateState("latest");
+      return;
+    }
+    setUpdateState("checking");
+    try {
+      const update = await window.__TAURI__.updater.check();
+      if (update) {
+        setAvailableVersion(update.version);
+        setUpdateState("available");
+      } else {
+        setUpdateState("latest");
+      }
+    } catch (err) {
+      setUpdateState("error");
+      setUpdateError(err instanceof Error ? err.message : "网络连接失败");
+    }
+  }, []);
+
+  const handleOpenUpdateCenter = useCallback(() => {
+    setUpdateCenterOpen(true);
+    if (updateState === "idle" || updateState === "error") {
+      void handleCheckUpdate();
+    }
+  }, [updateState, handleCheckUpdate]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!window.__TAURI__?.updater) return;
+    setUpdateState("downloading");
+    setDownloadPercent(0);
+    setUpdateError("");
+    try {
+      const update = await window.__TAURI__.updater.check();
+      if (!update) {
+        setUpdateState("latest");
+        return;
+      }
+      let total = 0;
+      let downloaded = 0;
+      await update.downloadAndInstall((ev) => {
+        if (ev.event === "Started" && ev.data?.contentLength) {
+          total = ev.data.contentLength;
+        } else if (ev.event === "Progress" && ev.data?.chunkLength) {
+          downloaded += ev.data.chunkLength;
+          if (total > 0) {
+            setDownloadPercent(Math.min(99, Math.round((downloaded / total) * 100)));
+          }
+        } else if (ev.event === "Finished") {
+          setDownloadPercent(100);
+        }
+      });
+      await window.__TAURI__.process?.relaunch();
+    } catch (err) {
+      setUpdateState("error");
+      setUpdateError(err instanceof Error ? err.message : "更新安装失败");
+    }
+  }, []);
+
+  // Interactive Canvas Pointer Logic (Compare Split Drag + Blur / Spotlight Box Drawing)
+  const getNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const y = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+    return { x, y };
+  };
+
+  const onCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const pt = getNormalizedPoint(e);
+    if (tool === "blur" || tool === "spotlight") {
+      setDraftRect({ startX: pt.x, startY: pt.y, curX: pt.x, curY: pt.y });
+      return;
+    }
+    if (state.mode === "compare") {
+      setIsDraggingSplit(true);
+      updateStateField("compareSplit", Math.round(Math.min(88, Math.max(12, pt.x * 100))));
+    }
+  };
+
+  const onCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const pt = getNormalizedPoint(e);
+    if (draftRect) {
+      setDraftRect((prev) => (prev ? { ...prev, curX: pt.x, curY: pt.y } : null));
+      return;
+    }
+    if (isDraggingSplit && state.mode === "compare") {
+      updateStateField("compareSplit", Math.round(Math.min(88, Math.max(12, pt.x * 100))));
+    }
+  };
+
+  const onCanvasPointerUp = () => {
+    if (draftRect && (tool === "blur" || tool === "spotlight")) {
+      const x = Math.min(draftRect.startX, draftRect.curX);
+      const y = Math.min(draftRect.startY, draftRect.curY);
+      const w = Math.abs(draftRect.curX - draftRect.startX);
+      const h = Math.abs(draftRect.curY - draftRect.startY);
+      if (w > 0.015 && h > 0.015) {
+        const spot: BlurSpot = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          x,
+          y,
+          w,
+          h,
+          kind: tool,
+        };
+        setState((prev) => ({ ...prev, annotations: [...prev.annotations, spot] }));
+        showToast(tool === "blur" ? "已添加隐私马赛克区域" : "已添加聚光标注框");
+      }
+      setDraftRect(null);
+    }
+    setIsDraggingSplit(false);
+  };
+
+  const undoAnnotation = () => {
+    setState((prev) => ({ ...prev, annotations: prev.annotations.slice(0, -1) }));
+  };
+
+  const clearAnnotations = () => {
+    setState((prev) => ({ ...prev, annotations: [] }));
+    showToast("已清空全部马赛克与标注框");
+  };
+
+  const exportDims = useMemo(() => computeExportDimensions(state, exportScale), [state, exportScale]);
+  const activeBackdrop = useMemo(() => getBackdropPreset(state.backdropId), [state.backdropId]);
+
+  const paletteActions = useMemo<PaletteAction[]>(() => {
+    const list: PaletteAction[] = [
+      { id: "exp-png", group: "常用动作", label: "保存高清成品图（弹出另存为）", hint: `${exportDims.width}×${exportDims.height}`, run: () => void handleSaveImage() },
+      { id: "copy-png", group: "常用动作", label: "复制高清图到剪贴板", hint: "直接粘贴到小红书/微信", run: () => void handleCopyPng() },
+      { id: "mode-single", group: "创作场景", label: "切换到「光影画框」16:9 演示模式", run: () => switchMode("single") },
+      { id: "mode-xhs", group: "创作场景", label: "切换到「小红书 3:4 爆款封面」模式", run: () => switchMode("xhs") },
+      { id: "mode-compare", group: "创作场景", label: "切换到「Before / After 前后对比」模式", run: () => switchMode("compare") },
+      { id: "toggle-theme", group: "工作台", label: darkUi ? "切换到日间清雅主题" : "切换到暗夜极客主题", run: () => setDarkUi((d) => !d) },
+      { id: "tool-blur", group: "标注工具", label: "启用「隐私马赛克」涂抹工具", run: () => setTool("blur") },
+      { id: "tool-spot", group: "标注工具", label: "启用「聚光高亮框」标注工具", run: () => setTool("spotlight") },
+      { id: "reset-all", group: "工作台", label: "重置所有工作室参数", run: handleReset },
+    ];
+    for (const bp of BACKDROPS) {
+      list.push({
+        id: `bp-${bp.id}`,
+        group: "精选背景",
+        label: `应用背景：${bp.name}`,
+        hint: bp.isDark ? "深色" : "浅色",
+        run: () => updateStateField("backdropId", bp.id),
+      });
+    }
+    return list;
+  }, [exportDims, handleSaveImage, handleCopyPng, switchMode, darkUi, handleReset, updateStateField]);
+
+  const filteredActions = useMemo(() => {
+    const q = paletteQuery.trim().toLowerCase();
+    if (!q) return paletteActions.slice(0, 12);
+    return paletteActions.filter(
+      (a) => a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q) || (a.hint || "").toLowerCase().includes(q)
+    );
+  }, [paletteActions, paletteQuery]);
+
+  const draftBoxStyle = useMemo(() => {
+    if (!draftRect) return null;
+    const left = Math.min(draftRect.startX, draftRect.curX) * 100;
+    const top = Math.min(draftRect.startY, draftRect.curY) * 100;
+    const width = Math.abs(draftRect.curX - draftRect.startX) * 100;
+    const height = Math.abs(draftRect.curY - draftRect.startY) * 100;
+    return { left: `${left}%`, top: `${top}%`, width: `${width}%`, height: `${height}%` };
+  }, [draftRect]);
+
+  return (
+    <div
+      className="h-screen h-[100dvh] w-screen overflow-hidden flex flex-col bg-[#ECEFF4] dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100 select-none transition-colors duration-200 safe-top"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDraggingFile(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDraggingFile(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDraggingFile(false);
+        const file = e.dataTransfer.files?.[0];
+        if (file) void handleFileImport(file, "primary");
+      }}
+    >
+      {/* Hidden File Inputs */}
+      <input
+        ref={primaryInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleFileImport(f, "primary");
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={beforeInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleFileImport(f, "before");
+          e.target.value = "";
+        }}
+      />
+
+      {/* Top Airy Frame Strip (Tauri Frameless Drag Region + Quick Actions) */}
+      <header
+        data-tauri-drag-region
+        className="h-11 shrink-0 px-3.5 flex items-center justify-between gap-3"
+      >
+        <div className="flex items-center gap-2.5 min-w-0" data-tauri-drag-region>
+          <div className="h-6 w-6 rounded-lg bg-slate-900 dark:bg-emerald-500 text-white dark:text-slate-950 flex items-center justify-center shadow-xs shrink-0">
+            <Camera className="w-3.5 h-3.5" />
+          </div>
+          <span className="font-semibold text-[13.5px] tracking-tight text-slate-900 dark:text-white truncate">
+            SnapStudio
+          </span>
+          <span className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md text-[10.5px] font-medium bg-white/80 dark:bg-white/10 text-slate-500 dark:text-slate-400 border border-slate-200/80 dark:border-white/10">
+            光影画框 · v{APP_VERSION}
+          </span>
+        </div>
+
+        {/* Center Command Trigger Pill */}
+        <button
+          type="button"
+          onClick={() => {
+            setPaletteOpen(true);
+            setPaletteQuery("");
+            setPaletteIdx(0);
+          }}
+          className="hidden md:flex items-center gap-2 h-7 px-3 rounded-full bg-white/75 dark:bg-white/[0.06] hover:bg-white dark:hover:bg-white/10 border border-slate-200/80 dark:border-white/10 text-[12px] text-slate-500 dark:text-slate-400 transition-colors cursor-pointer"
+        >
+          <Search className="w-3.5 h-3.5 text-slate-400" />
+          <span>搜索预设、切换场景或导出...</span>
+          <kbd className="ml-2 px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-100 dark:bg-white/10 text-slate-500 dark:text-slate-300">
+            Ctrl K
+          </kbd>
+        </button>
+
+        {/* Right Theme + DBX-style Cloud Update Center Icon + Frameless Window Controls */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleOpenUpdateCenter}
+            aria-label="打开更新中心"
+            title={updateState === "available" ? `发现新版本 v${availableVersion}，点击打开更新中心` : `更新中心 (v${APP_VERSION})`}
+            className="relative h-7 px-2 rounded-full flex items-center justify-center gap-1.5 text-slate-600 dark:text-slate-300 hover:bg-white/80 dark:hover:bg-white/10 transition-colors cursor-pointer"
+          >
+            <CloudDownload className="w-4 h-4" />
+            {updateState === "available" && (
+              <>
+                <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  v{availableVersion}
+                </span>
+                <span className="absolute top-0.5 right-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-[#ECEFF4] dark:ring-[#0B0D12]" />
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setDarkUi((d) => !d)}
+            aria-label="切换明暗主题"
+            className="h-7 w-7 rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-white/80 dark:hover:bg-white/10 transition-colors cursor-pointer"
+          >
+            {darkUi ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+          </button>
+
+          {isTauri && (
+            <div className="flex items-center ml-1 pl-1.5 border-l border-slate-300/70 dark:border-white/10">
+              <button
+                type="button"
+                aria-label="最小化"
+                onClick={() => void window.__TAURI__?.window?.getCurrentWindow().minimize()}
+                className="h-7 w-7 rounded-md flex items-center justify-center text-slate-500 hover:bg-slate-200/80 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="最大化"
+                onClick={() => void window.__TAURI__?.window?.getCurrentWindow().toggleMaximize()}
+                className="h-7 w-7 rounded-md flex items-center justify-center text-slate-500 hover:bg-slate-200/80 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <Maximize2 className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                aria-label="关闭窗口"
+                onClick={() => void window.__TAURI__?.window?.getCurrentWindow().close()}
+                className="h-7 w-7 rounded-md flex items-center justify-center text-slate-500 hover:bg-rose-500 hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Main 3-Column OpenDesign Studio Shell */}
+      <div className="flex-1 min-h-0 safe-shell-x safe-shell-bottom flex flex-col lg:flex-row gap-3 overflow-y-auto lg:overflow-hidden">
+        {/* Left Navigation & Asset Rail */}
+        <aside className="w-full lg:w-[224px] shrink-0 flex flex-col gap-3">
+          {/* Upload / Paste Card */}
+          <div className="flex flex-col gap-1.5">
+            <button
+              type="button"
+              onClick={() => primaryInputRef.current?.click()}
+              className="w-full h-10 px-3 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-950 hover:bg-slate-800 dark:hover:bg-slate-100 text-[13px] font-medium flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>{primaryName ? "更换当前截图" : "上传 / Ctrl+V 粘贴"}</span>
+            </button>
+
+            {state.mode === "compare" && (
+              <button
+                type="button"
+                onClick={() => beforeInputRef.current?.click()}
+                className="w-full h-8 px-3 rounded-xl bg-white/80 dark:bg-white/[0.06] hover:bg-white dark:hover:bg-white/10 border border-slate-200/80 dark:border-white/10 text-[12px] font-medium text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <ImageIcon className="w-3.5 h-3.5 text-slate-400" />
+                <span className="truncate">{beforeName ? `原图：${beforeName}` : "上传对比原图 (Before)"}</span>
+              </button>
+            )}
+          </div>
+
+          {/* Scene Mode Switcher */}
+          <div className="flex flex-col gap-1">
+            <div className="px-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+              创作场景
+            </div>
+            {(
+              [
+                { id: "single", label: "光影画框", desc: "16:9 发布会级截图", icon: Sparkles },
+                { id: "xhs", label: "小红书封面", desc: "3:4 杂志荧光标", icon: LayoutGrid },
+                { id: "compare", label: "前后对比", desc: "交互式左右拉链", icon: SplitSquareHorizontal },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = state.mode === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => switchMode(item.id)}
+                  className={`w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left transition-all cursor-pointer ${
+                    active
+                      ? "bg-white dark:bg-white/10 text-slate-900 dark:text-white shadow-xs ring-1 ring-slate-200/80 dark:ring-white/10"
+                      : "text-slate-600 dark:text-slate-400 hover:bg-white/60 dark:hover:bg-white/[0.05]"
+                  }`}
+                >
+                  <div
+                    className={`h-7 w-7 rounded-lg flex items-center justify-center shrink-0 ${
+                      active
+                        ? "bg-emerald-50 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+                        : "bg-slate-200/60 dark:bg-white/[0.06] text-slate-500 dark:text-slate-400"
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold leading-tight truncate">{item.label}</div>
+                    <div className="text-[11px] text-slate-400 dark:text-slate-500 truncate">{item.desc}</div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Instant Built-in Showcase Samples */}
+          <div className="hidden lg:flex flex-col gap-1.5 mt-1">
+            <div className="px-2 flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                内置样片
+              </span>
+              {primaryImg && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrimaryImg(null);
+                    setPrimaryName("");
+                  }}
+                  className="text-[11px] text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                >
+                  切回样片
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {SAMPLE_OPTIONS.map((smp) => {
+                const active = !primaryImg && state.sampleId === smp.id;
+                return (
+                  <button
+                    key={smp.id}
+                    type="button"
+                    onClick={() => {
+                      setPrimaryImg(null);
+                      setPrimaryName("");
+                      updateStateField("sampleId", smp.id);
+                    }}
+                    className={`px-2.5 py-2 rounded-xl text-left border transition-all cursor-pointer ${
+                      active
+                        ? "bg-white dark:bg-white/10 border-emerald-500/70 text-slate-900 dark:text-white shadow-xs"
+                        : "bg-white/50 dark:bg-white/[0.03] border-slate-200/70 dark:border-white/10 text-slate-600 dark:text-slate-400 hover:bg-white dark:hover:bg-white/[0.07]"
+                    }`}
+                  >
+                    <span className="block text-[10px] font-mono text-slate-400">{smp.tag}</span>
+                    <span className="block text-[12px] font-medium truncate mt-0.5">{smp.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Bottom Utility Footer */}
+          <div className="hidden lg:flex mt-auto pt-2 border-t border-slate-200/80 dark:border-white/10 items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setPaletteOpen(true);
+                setPaletteQuery("");
+              }}
+              className="flex-1 h-8 px-2.5 rounded-lg bg-white/70 dark:bg-white/[0.05] hover:bg-white dark:hover:bg-white/10 text-[12px] text-slate-600 dark:text-slate-300 flex items-center justify-center gap-1.5 border border-slate-200/70 dark:border-white/10 cursor-pointer"
+            >
+              <Command className="w-3.5 h-3.5" />
+              <span>快捷命令</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleReset}
+              title="恢复默认"
+              className="h-8 w-8 rounded-lg bg-white/70 dark:bg-white/[0.05] hover:bg-white dark:hover:bg-white/10 text-slate-500 dark:text-slate-400 flex items-center justify-center border border-slate-200/70 dark:border-white/10 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </aside>
+
+        {/* Center Floating Pure-White OpenDesign Studio Stage */}
+        <main className="flex-1 min-w-0 min-h-[420px] lg:min-h-0 rounded-[20px] bg-white dark:bg-[#12151E] border border-slate-200/80 dark:border-white/[0.08] shadow-[0_8px_32px_rgba(15,23,42,0.05)] dark:shadow-[0_12px_40px_rgba(0,0,0,0.45)] flex flex-col overflow-hidden relative">
+          {/* Stage Top Action Bar */}
+          <div className="min-h-12 px-3.5 py-2 border-b border-slate-100 dark:border-white/[0.07] flex flex-wrap items-center justify-between gap-2 shrink-0">
+            {/* Aspect Ratio Segmented Control */}
+            <div className="flex items-center gap-1 p-0.5 rounded-xl bg-slate-100/90 dark:bg-white/[0.06]">
+              {ASPECT_SPECS.map((spec) => {
+                const active = state.aspect === spec.id;
+                return (
+                  <button
+                    key={spec.id}
+                    type="button"
+                    onClick={() => updateStateField("aspect", spec.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[12px] font-medium transition-all cursor-pointer ${
+                      active
+                        ? "bg-white dark:bg-white/15 text-slate-900 dark:text-white shadow-xs"
+                        : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    {spec.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Canvas Interactive Tools (Pointer / Mosaic Blur / Spotlight) */}
+            <div className="flex items-center gap-1 p-0.5 rounded-xl bg-slate-100/90 dark:bg-white/[0.06]">
+              {(
+                [
+                  { id: "pointer", label: state.mode === "compare" ? "拖对比线" : "预览", icon: MousePointer2 },
+                  { id: "blur", label: "马赛克", icon: EyeOff },
+                  { id: "spotlight", label: "高亮框", icon: Focus },
+                ] as const
+              ).map((t) => {
+                const Icon = t.icon;
+                const active = tool === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setTool(t.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[12px] font-medium flex items-center gap-1 transition-all cursor-pointer ${
+                      active
+                        ? "bg-white dark:bg-white/15 text-emerald-700 dark:text-emerald-300 shadow-xs"
+                        : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">{t.label}</span>
+                  </button>
+                );
+              })}
+
+              {state.annotations.length > 0 && (
+                <div className="flex items-center pl-1 ml-0.5 border-l border-slate-200 dark:border-white/10">
+                  <button
+                    type="button"
+                    onClick={undoAnnotation}
+                    title="撤销上一个标注"
+                    className="p-1 rounded-md text-slate-500 hover:text-slate-800 dark:hover:text-white cursor-pointer"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearAnnotations}
+                    title="清空标注"
+                    className="p-1 rounded-md text-slate-500 hover:text-rose-600 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Primary Copy & Save Image Actions */}
+            <div className="flex items-center gap-1.5">
+              <span className="hidden xl:inline-block text-[11.5px] font-mono tabular-nums text-slate-400 dark:text-slate-500 mr-1">
+                {exportDims.width} × {exportDims.height}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopyPng()}
+                title="复制成品图片到剪贴板，可直接粘贴到微信或小红书"
+                className="h-8 px-3 rounded-xl bg-slate-100 dark:bg-white/[0.08] hover:bg-slate-200/80 dark:hover:bg-white/15 text-slate-700 dark:text-slate-100 text-[12px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copied ? "已复制" : "复制图片"}</span>
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleSaveImage()}
+                title="将当前精修好的成品图保存到电脑文件夹"
+                className="h-8 px-3.5 rounded-xl bg-slate-900 dark:bg-emerald-500 hover:bg-slate-800 dark:hover:bg-emerald-400 disabled:opacity-60 text-white dark:text-slate-950 text-[12px] font-semibold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>
+                  {saving
+                    ? "保存中..."
+                    : (QUALITY_PRESETS.find((q) => q.scale === exportScale)?.buttonLabel || "保存高清图")}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Interactive HiDPI Canvas Viewport */}
+          <div className="flex-1 min-h-0 p-4 sm:p-6 flex items-center justify-center bg-[radial-gradient(#CBD5E1_1px,transparent_1px)] dark:bg-[radial-gradient(rgba(255,255,255,0.06)_1px,transparent_1px)] [background-size:18px_18px] relative overflow-hidden">
+            <div className="relative max-w-full max-h-full flex items-center justify-center">
+              <canvas
+                ref={canvasRef}
+                onPointerDown={onCanvasPointerDown}
+                onPointerMove={onCanvasPointerMove}
+                onPointerUp={onCanvasPointerUp}
+                onPointerCancel={onCanvasPointerUp}
+                style={{
+                  cursor:
+                    tool === "blur" || tool === "spotlight"
+                      ? "crosshair"
+                      : state.mode === "compare"
+                        ? "ew-resize"
+                        : "default",
+                }}
+                className="max-w-full max-h-[calc(100vh-180px)] w-auto h-auto rounded-xl shadow-[0_14px_48px_rgba(15,23,42,0.14)] dark:shadow-[0_18px_60px_rgba(0,0,0,0.65)] ring-1 ring-slate-900/5 dark:ring-white/10 block touch-none"
+              />
+              {draftBoxStyle && (
+                <div
+                  style={draftBoxStyle}
+                  className={`absolute pointer-events-none rounded-md border-2 ${
+                    tool === "blur"
+                      ? "border-slate-900/70 bg-slate-900/20 backdrop-blur-[2px]"
+                      : "border-emerald-500 bg-emerald-500/15"
+                  }`}
+                />
+              )}
+            </div>
+
+            {/* Drag-and-Drop Overlay */}
+            {isDraggingFile && (
+              <div className="absolute inset-3 rounded-2xl border-2 border-dashed border-emerald-500 bg-emerald-50/90 dark:bg-emerald-950/85 backdrop-blur-xs flex flex-col items-center justify-center gap-2 z-20">
+                <Upload className="w-8 h-8 text-emerald-600 dark:text-emerald-400" />
+                <div className="text-[15px] font-semibold text-emerald-900 dark:text-emerald-100">
+                  松开鼠标，立即将截图装入光影画框
+                </div>
+              </div>
+            )}
+
+            {/* Floating Toast Pill */}
+            {toast && (
+              <div className="absolute bottom-4 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-slate-900/92 dark:bg-white text-white dark:text-slate-950 text-[12px] font-medium shadow-lg flex items-center gap-1.5 z-30">
+                <Sparkles className="w-3.5 h-3.5 text-emerald-400 dark:text-emerald-600" />
+                <span>{toast}</span>
+              </div>
+            )}
+          </div>
+
+          {/* Stage Subtle Footer Info Bar */}
+          <div className="h-8 px-4 border-t border-slate-100 dark:border-white/[0.06] flex items-center justify-between text-[11px] text-slate-400 dark:text-slate-500 shrink-0">
+            <div className="truncate">
+              {tool === "blur"
+                ? "马赛克模式：在画布上按住拖动，涂抹邮箱、Token 或敏感数据"
+                : tool === "spotlight"
+                  ? "聚光模式：在画布上框选要强调的功能区域"
+                  : state.mode === "compare"
+                    ? "前后对比模式：直接在画布上左右拖动即可调节对比分割线"
+                    : "提示：随时按 Ctrl+V 直接粘贴剪贴板截图，或拖入本地图片"}
+            </div>
+            <div className="hidden sm:flex items-center gap-2 shrink-0">
+              <span>背景：{activeBackdrop.name}</span>
+              <span>·</span>
+              <span>零上传纯本地渲染</span>
+            </div>
+          </div>
+        </main>
+
+        {/* Right Precision Inspector */}
+        <aside className="w-full lg:w-[278px] shrink-0 rounded-[20px] bg-white/85 dark:bg-[#12151E]/95 border border-slate-200/80 dark:border-white/[0.08] flex flex-col overflow-hidden">
+          {/* 3-Tab Segmented Switcher */}
+          <div className="p-2.5 border-b border-slate-100 dark:border-white/[0.07] shrink-0">
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-white/[0.06]">
+              {(
+                [
+                  { id: "style", label: "画框背景", icon: Layers },
+                  { id: "copy", label: "封面文案", icon: Type },
+                  { id: "layout", label: "构图参数", icon: SlidersHorizontal },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`py-1.5 rounded-lg text-[11.5px] font-medium flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                      active
+                        ? "bg-white dark:bg-white/15 text-slate-900 dark:text-white shadow-xs"
+                        : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Scrollable Inspector Body */}
+          <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+            {activeTab === "style" && (
+              <>
+                {/* Backdrop Swatch Grid */}
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[12px] font-semibold text-slate-700 dark:text-slate-200">精选背景光影</span>
+                    <span className="text-[11px] text-slate-400">{activeBackdrop.name}</span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-2">
+                    {BACKDROPS.map((bp) => {
+                      const active = state.backdropId === bp.id;
+                      return (
+                        <button
+                          key={bp.id}
+                          type="button"
+                          title={bp.name}
+                          onClick={() => updateStateField("backdropId", bp.id)}
+                          style={{ background: bp.cssPreview }}
+                          className={`h-10 rounded-xl border transition-all cursor-pointer relative ${
+                            active
+                              ? "ring-2 ring-emerald-500 ring-offset-2 ring-offset-white dark:ring-offset-[#12151E] border-transparent scale-[1.03]"
+                              : "border-slate-200/80 dark:border-white/15 hover:scale-[1.04]"
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Window Frame Picker */}
+                <div>
+                  <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-200 mb-2">画框形态</div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {FRAME_OPTIONS.map((opt) => {
+                      const active = state.frame === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateStateField("frame", opt.id)}
+                          className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            active
+                              ? "border-emerald-500 bg-emerald-50/70 dark:bg-emerald-500/15 text-slate-900 dark:text-white"
+                              : "border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.03] text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-white/[0.06]"
+                          }`}
+                        >
+                          <div className="text-[12px] font-semibold leading-tight">{opt.label}</div>
+                          <div className="text-[10.5px] text-slate-400 dark:text-slate-500 mt-0.5 truncate">{opt.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 3D Perspective Tilt */}
+                <div>
+                  <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-200 mb-2">空间倾角</div>
+                  <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-white/[0.06]">
+                    {TILT_OPTIONS.map((t) => {
+                      const active = state.tilt === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => updateStateField("tilt", t.id)}
+                          className={`py-1.5 rounded-lg text-[11.5px] font-medium transition-all cursor-pointer ${
+                            active
+                              ? "bg-white dark:bg-white/15 text-slate-900 dark:text-white shadow-xs"
+                              : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                          }`}
+                        >
+                          {t.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {state.frame === "browser" && (
+                  <div>
+                    <label className="block text-[12px] font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                      浏览器地址栏文案
+                    </label>
+                    <input
+                      type="text"
+                      value={state.browserUrl}
+                      onChange={(e) => updateStateField("browserUrl", e.target.value)}
+                      className="w-full h-9 px-3 rounded-xl bg-slate-50 dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/10 text-[12.5px] font-mono outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                )}
+              </>
+            )}
+
+            {activeTab === "copy" && (
+              <>
+                <label className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-white/[0.04] border border-slate-200/70 dark:border-white/10 cursor-pointer">
+                  <span className="text-[12.5px] font-medium text-slate-700 dark:text-slate-200">展示杂志标题头</span>
+                  <input
+                    type="checkbox"
+                    checked={state.showHeader}
+                    onChange={(e) => updateStateField("showHeader", e.target.checked)}
+                    className="h-4 w-4 accent-emerald-600 cursor-pointer"
+                  />
+                </label>
+
+                {state.showHeader && (
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-slate-500 mb-1">顶部徽标 (Eyebrow)</label>
+                      <input
+                        type="text"
+                        value={state.eyebrow}
+                        onChange={(e) => updateStateField("eyebrow", e.target.value)}
+                        className="w-full h-9 px-3 rounded-xl bg-slate-50 dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/10 text-[12.5px] outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-slate-500 mb-1">主标题</label>
+                      <input
+                        type="text"
+                        value={state.headline}
+                        onChange={(e) => updateStateField("headline", e.target.value)}
+                        className="w-full h-9 px-3 rounded-xl bg-slate-50 dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/10 text-[12.5px] outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11.5px] font-medium text-slate-500">荧光标高亮词</label>
+                        <div className="flex items-center gap-1.5">
+                          {(Object.keys(HIGHLIGHT_COLORS) as HighlightColorId[]).map((cid) => (
+                            <button
+                              key={cid}
+                              type="button"
+                              title={HIGHLIGHT_COLORS[cid].label}
+                              onClick={() => updateStateField("highlightColor", cid)}
+                              style={{ backgroundColor: HIGHLIGHT_COLORS[cid].swatch }}
+                              className={`h-4 w-4 rounded-full cursor-pointer transition-transform ${
+                                state.highlightColor === cid ? "ring-2 ring-slate-900 dark:ring-white scale-110" : ""
+                              }`}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                      <input
+                        type="text"
+                        value={state.highlightWord}
+                        onChange={(e) => updateStateField("highlightWord", e.target.value)}
+                        placeholder="输入主标题里的关键词"
+                        className="w-full h-9 px-3 rounded-xl bg-slate-50 dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/10 text-[12.5px] outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-slate-500 mb-1">副标题说明</label>
+                      <textarea
+                        rows={2}
+                        value={state.subtitle}
+                        onChange={(e) => updateStateField("subtitle", e.target.value)}
+                        className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/10 text-[12px] outline-none focus:border-emerald-500 resize-none"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {state.mode === "compare" && (
+                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100 dark:border-white/[0.07]">
+                    <div>
+                      <label className="block text-[11px] text-slate-500 mb-1">左侧原图标注</label>
+                      <input
+                        type="text"
+                        value={state.compareLeftLabel}
+                        onChange={(e) => updateStateField("compareLeftLabel", e.target.value)}
+                        className="w-full h-8 px-2.5 rounded-lg bg-slate-50 dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/10 text-[12px] outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500 mb-1">右侧成品标注</label>
+                      <input
+                        type="text"
+                        value={state.compareRightLabel}
+                        onChange={(e) => updateStateField("compareRightLabel", e.target.value)}
+                        className="w-full h-8 px-2.5 rounded-lg bg-slate-50 dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/10 text-[12px] outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-slate-100 dark:border-white/[0.07] space-y-2">
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <span className="text-[12px] font-medium text-slate-700 dark:text-slate-200">底部极简角标</span>
+                    <input
+                      type="checkbox"
+                      checked={state.showWatermark}
+                      onChange={(e) => updateStateField("showWatermark", e.target.checked)}
+                      className="h-4 w-4 accent-emerald-600 cursor-pointer"
+                    />
+                  </label>
+                  {state.showWatermark && (
+                    <input
+                      type="text"
+                      value={state.watermark}
+                      onChange={(e) => updateStateField("watermark", e.target.value)}
+                      className="w-full h-8 px-2.5 rounded-lg bg-slate-50 dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/10 text-[12px] outline-none focus:border-emerald-500"
+                    />
+                  )}
+                </div>
+              </>
+            )}
+
+            {activeTab === "layout" && (
+              <div className="space-y-4">
+                {(
+                  [
+                    { key: "padding", label: "画布留白", min: 28, max: 140, unit: "px" },
+                    { key: "radius", label: "窗口圆角", min: 0, max: 32, unit: "px" },
+                    { key: "shadow", label: "环境阴影", min: 0, max: 100, unit: "%" },
+                    { key: "scale", label: "画面缩放", min: 75, max: 108, unit: "%" },
+                  ] as const
+                ).map((item) => (
+                  <div key={item.key}>
+                    <div className="flex items-center justify-between text-[12px] mb-1.5">
+                      <span className="font-medium text-slate-700 dark:text-slate-200">{item.label}</span>
+                      <span className="font-mono tabular-nums text-slate-400">
+                        {state[item.key]}
+                        {item.unit}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={item.min}
+                      max={item.max}
+                      value={state[item.key]}
+                      onChange={(e) => updateStateField(item.key, Number(e.target.value))}
+                      className="w-full"
+                    />
+                  </div>
+                ))}
+
+                {state.mode === "compare" && (
+                  <div>
+                    <div className="flex items-center justify-between text-[12px] mb-1.5">
+                      <span className="font-medium text-slate-700 dark:text-slate-200">对比分割位置</span>
+                      <span className="font-mono tabular-nums text-slate-400">{state.compareSplit}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={12}
+                      max={88}
+                      value={state.compareSplit}
+                      onChange={(e) => updateStateField("compareSplit", Number(e.target.value))}
+                      className="w-full"
+                    />
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-slate-100 dark:border-white/[0.07]">
+                  <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-200 mb-2">保存画质</div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {QUALITY_PRESETS.map((s) => (
+                      <button
+                        key={s.scale}
+                        type="button"
+                        onClick={() => setExportScale(s.scale)}
+                        className={`py-1.5 rounded-xl text-[11.5px] font-medium border cursor-pointer transition-all ${
+                          exportScale === s.scale
+                            ? "border-emerald-500 bg-emerald-50/70 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-200"
+                            : "border-slate-200/80 dark:border-white/10 text-slate-500 hover:bg-slate-50 dark:hover:bg-white/5"
+                        }`}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="mt-3 text-[12px] font-semibold text-slate-700 dark:text-slate-200 mb-2">图片格式</div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        { val: "png", label: "PNG 无损" },
+                        { val: "jpeg", label: "JPG 轻量" },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.val}
+                        type="button"
+                        onClick={() => setExportFormat(f.val)}
+                        className={`py-1.5 rounded-xl text-[11.5px] font-medium border cursor-pointer transition-all ${
+                          exportFormat === f.val
+                            ? "border-emerald-500 bg-emerald-50/70 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-200"
+                            : "border-slate-200/80 dark:border-white/10 text-slate-500 hover:bg-slate-50 dark:hover:bg-white/5"
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="mt-2.5 text-[11px] font-mono tabular-nums text-slate-400 text-center">
+                    成品分辨率：{exportDims.width} × {exportDims.height} px
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {/* DBX-style Update Center Modal */}
+      <UpdateCenterModal
+        open={updateCenterOpen}
+        onClose={() => setUpdateCenterOpen(false)}
+        appVersion={APP_VERSION}
+        repoSlug={GITHUB_REPO}
+        isTauri={isTauri}
+        updateState={updateState}
+        availableVersion={availableVersion}
+        downloadPercent={downloadPercent}
+        errorMsg={updateError}
+        onCheckUpdate={() => void handleCheckUpdate()}
+        onInstallUpdate={() => void handleInstallUpdate()}
+      />
+
+      {/* Ctrl+K Command Palette Modal */}
+      {paletteOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/35 backdrop-blur-xs flex items-start justify-center pt-[12vh] px-4"
+          onClick={() => setPaletteOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#141822] border border-slate-200/90 dark:border-white/10 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="h-12 px-4 border-b border-slate-100 dark:border-white/[0.08] flex items-center gap-2.5">
+              <Search className="w-4 h-4 text-slate-400" />
+              <input
+                ref={paletteInputRef}
+                type="text"
+                value={paletteQuery}
+                onChange={(e) => {
+                  setPaletteQuery(e.target.value);
+                  setPaletteIdx(0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setPaletteIdx((i) => Math.min(filteredActions.length - 1, i + 1));
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setPaletteIdx((i) => Math.max(0, i - 1));
+                  } else if (e.key === "Enter" && filteredActions[paletteIdx]) {
+                    e.preventDefault();
+                    filteredActions[paletteIdx].run();
+                    setPaletteOpen(false);
+                  }
+                }}
+                placeholder="输入命令、场景或背景名称..."
+                className="flex-1 bg-transparent text-[13.5px] outline-none text-slate-900 dark:text-white placeholder:text-slate-400"
+              />
+              <kbd className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-100 dark:bg-white/10 text-slate-400">
+                ESC
+              </kbd>
+            </div>
+            <div className="max-h-80 overflow-y-auto p-2 space-y-0.5">
+              {filteredActions.length === 0 ? (
+                <div className="py-8 text-center text-[12.5px] text-slate-400">没有匹配的快捷命令</div>
+              ) : (
+                filteredActions.map((act, idx) => (
+                  <button
+                    key={act.id}
+                    type="button"
+                    onMouseEnter={() => setPaletteIdx(idx)}
+                    onClick={() => {
+                      act.run();
+                      setPaletteOpen(false);
+                    }}
+                    className={`w-full px-3 py-2 rounded-xl flex items-center justify-between text-left transition-colors cursor-pointer ${
+                      idx === paletteIdx
+                        ? "bg-emerald-50 dark:bg-emerald-500/20 text-emerald-950 dark:text-emerald-100"
+                        : "text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-white/5"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/10 text-slate-500 dark:text-slate-400 shrink-0">
+                        {act.group}
+                      </span>
+                      <span className="text-[13px] font-medium truncate">{act.label}</span>
+                    </div>
+                    {act.hint && <span className="text-[11px] text-slate-400 ml-2 shrink-0">{act.hint}</span>}
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
