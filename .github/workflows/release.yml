@@ -89,7 +89,7 @@ jobs:
         run: |
           node -e '
             const fs = require("fs");
-            const ver = (process.env.RELEASE_TAG || "v0.1.0").replace(/^v/, "").split("-")[0];
+            const ver = (process.env.RELEASE_TAG || "v0.1.4").replace(/^v/, "").split("-")[0];
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
             pkg.version = ver;
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
@@ -99,6 +99,12 @@ jobs:
             let cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
             cargo = cargo.replace(/^version\s*=\s*"[^"]+"/m, `version = "${ver}"`);
             fs.writeFileSync("src-tauri/Cargo.toml", cargo);
+            let appTsx = fs.readFileSync("src/App.tsx", "utf8");
+            const nextAppTsx = appTsx.replace(/^(const APP_VERSION = )"[^"]+";/m, `$1"${ver}";`);
+            if (nextAppTsx === appTsx && !appTsx.includes(`const APP_VERSION = "${ver}";`)) {
+              throw new Error("Failed to sync APP_VERSION in src/App.tsx");
+            }
+            fs.writeFileSync("src/App.tsx", nextAppTsx);
             console.log("Synced version to", ver);
           '
 
@@ -162,6 +168,26 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Sync release version into web bundle
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ver = (process.env.RELEASE_TAG || "v0.1.4").replace(/^v/, "").split("-")[0];
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = ver;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+            let appTsx = fs.readFileSync("src/App.tsx", "utf8");
+            const nextAppTsx = appTsx.replace(/^(const APP_VERSION = )"[^"]+";/m, `$1"${ver}";`);
+            if (nextAppTsx === appTsx && !appTsx.includes(`const APP_VERSION = "${ver}";`)) {
+              throw new Error("Failed to sync APP_VERSION in src/App.tsx");
+            }
+            fs.writeFileSync("src/App.tsx", nextAppTsx);
+            console.log("Synced web bundle version to", ver);
+          '
 
       - name: Build static web & PWA bundle
         run: pnpm build

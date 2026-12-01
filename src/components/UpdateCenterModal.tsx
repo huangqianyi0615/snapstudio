@@ -25,7 +25,39 @@ export interface ChangelogEntry {
   highlights: string[];
 }
 
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string) =>
+    v
+      .trim()
+      .replace(/^v/i, "")
+      .split("-")[0]
+      .split(".")
+      .map((part) => {
+        const n = Number.parseInt(part, 10);
+        return Number.isFinite(n) ? n : 0;
+      });
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
 export const BUILTIN_CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "0.1.4",
+    date: "2026-12-01",
+    highlights: [
+      "桌面端接入 Tauri v2 真自动更新命令与实时下载进度事件（updater://progress），外链跳转改走白名单安全通道",
+      "隐私马赛克全面重构为真实像素下采样宏块算法，100% 不可逆抹除敏感文字并兼容 1×/2×/3× 导出分辨率",
+      "封面主标题、眉标与副标题支持中英混排安全宽自动换行与弹性缩字，多行荧光标跨行依然精准贴合关键词",
+    ],
+  },
   {
     version: "0.1.3",
     date: "2026-12-01",
@@ -76,6 +108,7 @@ interface UpdateCenterModalProps {
   errorMsg: string;
   onCheckUpdate: () => void;
   onInstallUpdate: () => void;
+  onOpenExternalUrl: (url: string) => void;
 }
 
 export const UpdateCenterModal: React.FC<UpdateCenterModalProps> = ({
@@ -90,6 +123,7 @@ export const UpdateCenterModal: React.FC<UpdateCenterModalProps> = ({
   errorMsg,
   onCheckUpdate,
   onInstallUpdate,
+  onOpenExternalUrl,
 }) => {
   const [tab, setTab] = useState<"app" | "changelog">("app");
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -97,6 +131,13 @@ export const UpdateCenterModal: React.FC<UpdateCenterModalProps> = ({
   const [historyLoading, setHistoryLoading] = useState(false);
 
   const releasesUrl = `https://github.com/${repoSlug}/releases`;
+
+  const handleLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, url: string) => {
+    if (isTauri) {
+      e.preventDefault();
+      onOpenExternalUrl(url);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -205,53 +246,79 @@ export const UpdateCenterModal: React.FC<UpdateCenterModalProps> = ({
             <div className="space-y-4">
               {/* Primary Version Status Line */}
               <div className="flex items-start justify-between gap-3">
-                <div className="space-y-1">
+                <div className="space-y-1 w-full">
                   {updateState === "checking" && (
                     <div className="flex items-center gap-2 text-[14px] text-slate-600 dark:text-slate-300">
                       <RefreshCw className="w-4 h-4 animate-spin text-emerald-600" />
-                      <span>正在检查 SnapStudio 最新版本…</span>
+                      <span>
+                        {isTauri ? "正在检查 SnapStudio 桌面最新版本…" : "正在查询 GitHub Releases 最新版本…"}
+                      </span>
                     </div>
                   )}
                   {updateState === "available" && (
                     <div className="space-y-1">
                       <div className="flex items-center gap-2 text-[14px] font-semibold text-emerald-700 dark:text-emerald-300">
-                        <Sparkles className="w-4 h-4" />
-                        <span>发现新版本 v{availableVersion}（当前版本 {appVersion}）</span>
+                        <Sparkles className="w-4 h-4 shrink-0" />
+                        <span>
+                          {isTauri
+                            ? `发现新版本 v${availableVersion}（当前版本 ${appVersion}）`
+                            : `桌面端已有新版本 v${availableVersion}（当前网页版 ${appVersion}）`}
+                        </span>
                       </div>
                       <p className="text-[12.5px] text-slate-500 dark:text-slate-400">
-                        支持签名增量热更新，点击下方按钮即可自动下载并原地重启升级。
+                        {isTauri
+                          ? "支持签名增量热更新，点击下方按钮即可自动下载并原地重启升级。"
+                          : "网页版无需手动安装，可点击右下角前往下载页获取最新桌面客户端。"}
                       </p>
                     </div>
                   )}
                   {updateState === "downloading" && (
-                    <div className="space-y-2 w-full min-w-[320px]">
+                    <div className="space-y-2 w-full">
                       <div className="flex items-center justify-between text-[13px] font-medium text-slate-700 dark:text-slate-200">
-                        <span>正在下载签名更新包 v{availableVersion}…</span>
-                        <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                        <span>
+                          {downloadPercent >= 100
+                            ? `v${availableVersion} 下载完成，正在安装并重启…`
+                            : `正在下载签名更新包 v${availableVersion}…`}
+                        </span>
+                        <span
+                          data-testid="update-download-percent"
+                          className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400"
+                        >
                           {downloadPercent}%
                         </span>
                       </div>
                       <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-white/10 overflow-hidden">
                         <div
                           className="h-full rounded-full bg-emerald-500 transition-all duration-200"
-                          style={{ width: `${Math.max(6, downloadPercent)}%` }}
+                          style={{ width: `${Math.max(6, Math.min(100, downloadPercent))}%` }}
                         />
                       </div>
                     </div>
                   )}
-                  {(updateState === "latest" || updateState === "idle") && (
+                  {updateState === "latest" && (
                     <div className="flex items-center gap-2 text-[14px] text-slate-700 dark:text-slate-200">
                       <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                       <span>
                         {isTauri
                           ? `SnapStudio 已是最新版本（${appVersion}）。`
-                          : `当前为网页试玩版（${appVersion}），可点击右下角下载桌面客户端。`}
+                          : `当前为网页版（${appVersion}），已同步 GitHub 最新正式版本；也可前往下载桌面客户端。`}
+                      </span>
+                    </div>
+                  )}
+                  {updateState === "idle" && (
+                    <div className="flex items-center gap-2 text-[14px] text-slate-700 dark:text-slate-200">
+                      <CheckCircle2 className="w-4 h-4 text-slate-400 dark:text-slate-500 shrink-0" />
+                      <span>
+                        {isTauri
+                          ? `当前桌面版本 v${appVersion}，点击下方可检查可用更新。`
+                          : `当前为网页版（${appVersion}），桌面自动更新仅在客户端内提供，可点击右下角下载桌面版。`}
                       </span>
                     </div>
                   )}
                   {updateState === "error" && (
                     <div className="text-[13.5px] text-rose-600 dark:text-rose-400">
-                      检查或下载更新失败：{errorMsg || "网络异常，可直接打开下载页手动更新"}
+                      {isTauri ? "检查或下载更新失败：" : "查询 GitHub 版本信息失败："}
+                      {errorMsg || "网络异常，可直接打开下载页手动更新"}
                     </div>
                   )}
                 </div>
@@ -279,6 +346,7 @@ export const UpdateCenterModal: React.FC<UpdateCenterModalProps> = ({
                           href={item.url}
                           target="_blank"
                           rel="noopener noreferrer"
+                          onClick={(e) => handleLinkClick(e, item.url)}
                           className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-50 dark:bg-white/[0.04] hover:bg-slate-100 dark:hover:bg-white/[0.08] transition-colors text-[12.5px]"
                         >
                           <div className="flex items-center gap-2 min-w-0">
@@ -298,17 +366,34 @@ export const UpdateCenterModal: React.FC<UpdateCenterModalProps> = ({
                         </a>
                       ))
                     ) : (
-                      BUILTIN_CHANGELOG.map((c) => (
-                        <div
-                          key={c.version}
-                          className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-50 dark:bg-white/[0.04] text-[12.5px]"
-                        >
-                          <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
-                            v{c.version}
-                          </span>
-                          <span className="font-mono text-[11px] text-slate-400">{c.date}</span>
-                        </div>
-                      ))
+                      BUILTIN_CHANGELOG.map((c) => {
+                        const tagUrl = `${releasesUrl}/tag/v${c.version}`;
+                        return (
+                          <a
+                            key={c.version}
+                            href={tagUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => handleLinkClick(e, tagUrl)}
+                            className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-50 dark:bg-white/[0.04] hover:bg-slate-100 dark:hover:bg-white/[0.08] transition-colors text-[12.5px]"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                                v{c.version}
+                              </span>
+                              {c.version === appVersion && (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                                  当前
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 text-slate-400 shrink-0">
+                              <span className="font-mono text-[11px]">{c.date}</span>
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </div>
+                          </a>
+                        );
+                      })
                     )}
                   </div>
                 )}
@@ -373,6 +458,7 @@ export const UpdateCenterModal: React.FC<UpdateCenterModalProps> = ({
                 href={releasesUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => handleLinkClick(e, releasesUrl)}
                 className="h-9 px-4 rounded-xl bg-slate-900 dark:bg-white hover:bg-slate-800 dark:hover:bg-slate-100 text-white dark:text-slate-950 text-[13px] font-semibold flex items-center gap-1.5 shadow-xs transition-colors"
               >
                 <span>打开下载页</span>

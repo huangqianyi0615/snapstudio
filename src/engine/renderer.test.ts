@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BUILTIN_CHANGELOG } from "../components/UpdateCenterModal";
+import { BUILTIN_CHANGELOG, compareSemver } from "../components/UpdateCenterModal";
 import {
   ASPECT_SPECS,
   BACKDROPS,
@@ -10,7 +10,27 @@ import {
   getAspectSpec,
   getBackdropPreset,
 } from "../data/presets";
-import { clamp, computeExportDimensions, listBackdropIds } from "./renderer";
+import {
+  clamp,
+  computeExportDimensions,
+  computeLineHighlightSegments,
+  computeMosaicBlocks,
+  listBackdropIds,
+  truncateTextWithEllipsis,
+  wrapBalancedText,
+  wrapTextWithRanges,
+} from "./renderer";
+
+/** Deterministic mock width measurer: CJK = 20px, ASCII = 11px, space = 6px */
+function mockMeasure(str: string): number {
+  let w = 0;
+  for (const ch of Array.from(str)) {
+    if (ch === " ") w += 6;
+    else if (/^[\x20-\x7E]$/.test(ch)) w += 11;
+    else w += 20;
+  }
+  return w;
+}
 
 describe("SnapStudio renderer & presets", () => {
   it("clamps numeric values cleanly within bounds", () => {
@@ -68,8 +88,89 @@ describe("SnapStudio renderer & presets", () => {
     expect(formatExportFilename("single", "16:9", "jpeg", "2026-12-01")).toBe("SnapStudio-single-16x9-2026-12-01.jpg");
   });
 
-  it("keeps built-in changelog updated for v0.1.3 PWA & GitHub Pages release", () => {
-    expect(BUILTIN_CHANGELOG[0]?.version).toBe("0.1.3");
-    expect(BUILTIN_CHANGELOG[0]?.highlights.length).toBeGreaterThanOrEqual(2);
+  it("keeps built-in changelog updated for v0.1.4 and compares semver cleanly", () => {
+    expect(BUILTIN_CHANGELOG[0]?.version).toBe("0.1.4");
+    expect(BUILTIN_CHANGELOG[0]?.highlights.length).toBeGreaterThanOrEqual(3);
+    expect(compareSemver("v0.2.0", "0.1.4")).toBe(1);
+    expect(compareSemver("0.1.4", "0.1.4")).toBe(0);
+    expect(compareSemver("0.1.3", "0.1.4")).toBe(-1);
+    expect(compareSemver("0.1.10", "0.1.4")).toBe(1);
+  });
+
+  it("wraps mixed CJK/English text within maxWidth without splitting words or orphan punctuation", () => {
+    const text = "告别土味 Demo，用 SnapStudio 一键打造 Apple Keynote 级高质感封面";
+    const lines = wrapTextWithRanges(text, 220, mockMeasure);
+    expect(lines.length).toBeGreaterThanOrEqual(2);
+    for (const line of lines) {
+      expect(mockMeasure(line.text)).toBeLessThanOrEqual(220);
+      expect(line.text).toBe(text.slice(line.start, line.end));
+      expect(line.text.startsWith("，")).toBe(false);
+      expect(line.text.startsWith(" ")).toBe(false);
+      expect(line.text.endsWith(" ")).toBe(false);
+    }
+    // English word "SnapStudio" should remain intact on a single line
+    expect(lines.some((l) => l.text.includes("SnapStudio"))).toBe(true);
+  });
+
+  it("highlights keywords accurately even when split across multiple wrapped lines", () => {
+    const headline = "告别土味 Demo，一键打造 Apple Keynote 级高质感封面";
+    const keyword = "一键打造 Apple Keynote";
+    const lines = wrapBalancedText(headline, 240, 3, mockMeasure);
+    expect(lines.length).toBeGreaterThanOrEqual(2);
+
+    const segments = computeLineHighlightSegments(headline, lines, keyword);
+    const reconstructed = lines
+      .map((line, i) => segments[i].map((s) => line.text.slice(s.start, s.end)).join(""))
+      .filter(Boolean)
+      .join(" ");
+
+    // Every character of the keyword (excluding wrap whitespace) must be highlighted across lines
+    expect(reconstructed.replace(/\s+/g, "")).toBe(keyword.replace(/\s+/g, ""));
+    // Verify each segment aligns strictly inside its line bounds
+    lines.forEach((line, i) => {
+      for (const seg of segments[i]) {
+        expect(seg.start).toBeGreaterThanOrEqual(0);
+        expect(seg.end).toBeLessThanOrEqual(line.text.length);
+        expect(seg.end).toBeGreaterThan(seg.start);
+      }
+    });
+  });
+
+  it("truncates overly long eyebrow text cleanly with an ellipsis inside maxWidth", () => {
+    const longEyebrow = "SUPER LONG EDITORIAL BADGE · 小红书 2026 年度效率工具全栈实战指南与自动化发布";
+    const truncated = truncateTextWithEllipsis(longEyebrow, 200, mockMeasure);
+    expect(truncated.endsWith("…")).toBe(true);
+    expect(mockMeasure(truncated)).toBeLessThanOrEqual(200);
+  });
+
+  it("computes true opaque mean-color mosaic macroblocks destroying fine stroke variance", () => {
+    // Construct a 28x14 canvas region containing crisp white text strokes on a dark #0F1117 background
+    const width = 28;
+    const height = 14;
+    const pixels = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = (y * width + x) * 4;
+        // Left block (x < 14): 50% dark (10,20,30), 50% bright white stroke (250,250,250)
+        // Right block (x >= 14): solid emerald (16, 185, 129)
+        if (x < 14) {
+          const isStroke = x % 2 === 0;
+          pixels[idx] = isStroke ? 250 : 10;
+          pixels[idx + 1] = isStroke ? 250 : 20;
+          pixels[idx + 2] = isStroke ? 250 : 30;
+          pixels[idx + 3] = 255;
+        } else {
+          pixels[idx] = 16;
+          pixels[idx + 1] = 185;
+          pixels[idx + 2] = 129;
+          pixels[idx + 3] = 255;
+        }
+      }
+    }
+
+    const blocks = computeMosaicBlocks(pixels, width, height, 14);
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]).toEqual({ x: 0, y: 0, w: 14, h: 14, r: 130, g: 135, b: 140 });
+    expect(blocks[1]).toEqual({ x: 14, y: 0, w: 14, h: 14, r: 16, g: 185, b: 129 });
   });
 });

@@ -1,6 +1,6 @@
 [package]
 name = "snapstudio"
-version = "0.1.0"
+version = "0.1.4"
 description = "SnapStudio — Apple/OpenDesign-grade screenshot framing & 3:4 cover studio"
 authors = ["huangqianyi0615"]
 edition = "2021"

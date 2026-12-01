@@ -27,7 +27,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { UpdateCenterModal } from "./components/UpdateCenterModal";
+import { UpdateCenterModal, compareSemver } from "./components/UpdateCenterModal";
 import {
   ASPECT_SPECS,
   AspectRatioId,
@@ -66,6 +66,20 @@ interface PaletteAction {
   run: () => void;
 }
 
+interface TauriUpdateCheckInfo {
+  available: boolean;
+  current_version: string;
+  version: string | null;
+  body: string | null;
+  date: string | null;
+}
+
+interface TauriUpdateProgress {
+  downloaded: number;
+  total: number | null;
+  finished: boolean;
+}
+
 declare global {
   interface Window {
     showSaveFilePicker?: (options?: {
@@ -79,6 +93,15 @@ declare global {
       }>;
     }>;
     __TAURI__?: {
+      core?: {
+        invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+      event?: {
+        listen: <T = unknown>(
+          event: string,
+          handler: (event: { event: string; id?: number; payload: T }) => void
+        ) => Promise<() => void>;
+      };
       window?: {
         getCurrentWindow: () => {
           minimize: () => Promise<void>;
@@ -86,17 +109,6 @@ declare global {
           close: () => Promise<void>;
           startDragging: () => Promise<void>;
         };
-      };
-      updater?: {
-        check: () => Promise<{
-          version: string;
-          downloadAndInstall: (
-            cb?: (ev: { event: string; data?: { contentLength?: number; chunkLength?: number } }) => void
-          ) => Promise<void>;
-        } | null>;
-      };
-      process?: {
-        relaunch: () => Promise<void>;
       };
     };
   }
@@ -123,7 +135,7 @@ const SAMPLE_OPTIONS: Array<{ id: SampleId; label: string; tag: string }> = [
   { id: "mobile", label: "移动杂志卡", tag: "App" },
 ];
 
-const APP_VERSION = "0.1.3";
+const APP_VERSION = "0.1.4";
 const GITHUB_REPO = "huangqianyi0615/snapstudio";
 
 function loadImageFromFile(file: File): Promise<HTMLImageElement> {
@@ -181,6 +193,7 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [paletteIdx, setPaletteIdx] = useState(0);
+  const [appVersion, setAppVersion] = useState<string>(APP_VERSION);
   const [updateState, setUpdateState] = useState<"idle" | "checking" | "available" | "downloading" | "latest" | "error">("idle");
   const [availableVersion, setAvailableVersion] = useState<string>("");
   const [downloadPercent, setDownloadPercent] = useState<number>(0);
@@ -193,7 +206,7 @@ export default function App() {
   const paletteInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const isTauri = typeof window !== "undefined" && Boolean(window.__TAURI__);
+  const isTauri = typeof window !== "undefined" && Boolean(window.__TAURI__?.core?.invoke);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -434,21 +447,42 @@ export default function App() {
     }
   }, [exportHighResCanvas, handleSaveImage, showToast]);
 
-  // Silent background update check on desktop launch so new versions surface automatically
+  // Sync real desktop version & run delayed silent update check on desktop launch
   useEffect(() => {
-    if (!isTauri || !window.__TAURI__?.updater) return;
+    const invoke = window.__TAURI__?.core?.invoke;
+    if (!invoke) return;
+    let cancelled = false;
+
+    void invoke<string>("get_app_version")
+      .then((ver) => {
+        if (!cancelled && typeof ver === "string" && ver.trim()) {
+          setAppVersion(ver.trim());
+        }
+      })
+      .catch(() => {
+        // fall back to bundled APP_VERSION
+      });
+
     const timer = window.setTimeout(async () => {
       try {
-        const update = await window.__TAURI__?.updater?.check();
-        if (update) {
-          setAvailableVersion(update.version);
+        const info = await invoke<TauriUpdateCheckInfo>("check_app_update");
+        if (cancelled || !info) return;
+        if (info.current_version) {
+          setAppVersion(info.current_version);
+        }
+        if (info.available && info.version) {
+          setAvailableVersion(info.version);
           setUpdateState("available");
         }
       } catch {
         // silent on offline launch
       }
-    }, 2000);
-    return () => window.clearTimeout(timer);
+    }, 1200);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [isTauri]);
 
   const handleReset = useCallback(() => {
@@ -461,26 +495,72 @@ export default function App() {
     showToast("已恢复默认工作室参数");
   }, [showToast]);
 
+  const handleOpenExternalUrl = useCallback(
+    async (url: string) => {
+      const invoke = window.__TAURI__?.core?.invoke;
+      if (invoke) {
+        try {
+          await invoke("open_external_url", { url });
+          return;
+        } catch (err) {
+          const msg = typeof err === "string" ? err : err instanceof Error ? err.message : "外部链接打开失败";
+          showToast(`外链跳转失败：${msg}`);
+          return;
+        }
+      }
+      window.open(url, "_blank", "noopener,noreferrer");
+    },
+    [showToast]
+  );
+
   const handleCheckUpdate = useCallback(async () => {
     setUpdateError("");
-    if (!window.__TAURI__?.updater) {
-      setUpdateState("latest");
+    const invoke = window.__TAURI__?.core?.invoke;
+    if (invoke) {
+      setUpdateState("checking");
+      try {
+        const info = await invoke<TauriUpdateCheckInfo>("check_app_update");
+        if (info?.current_version) {
+          setAppVersion(info.current_version);
+        }
+        if (info?.available && info.version) {
+          setAvailableVersion(info.version);
+          setUpdateState("available");
+        } else {
+          setAvailableVersion("");
+          setUpdateState("latest");
+        }
+      } catch (err) {
+        setUpdateState("error");
+        setUpdateError(typeof err === "string" ? err : err instanceof Error ? err.message : "网络连接失败");
+      }
       return;
     }
+
+    // Web version: query GitHub Releases latest API honestly without faking desktop auto-update
     setUpdateState("checking");
     try {
-      const update = await window.__TAURI__.updater.check();
-      if (update) {
-        setAvailableVersion(update.version);
+      const resp = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+        headers: { Accept: "application/vnd.github+json" },
+      });
+      if (!resp.ok) {
+        setUpdateState("idle");
+        return;
+      }
+      const data = (await resp.json()) as { tag_name?: string };
+      const latestVer = String(data?.tag_name || "").replace(/^v/i, "").trim();
+      if (latestVer && compareSemver(latestVer, appVersion) > 0) {
+        setAvailableVersion(latestVer);
         setUpdateState("available");
       } else {
+        setAvailableVersion("");
         setUpdateState("latest");
       }
-    } catch (err) {
-      setUpdateState("error");
-      setUpdateError(err instanceof Error ? err.message : "网络连接失败");
+    } catch {
+      // Offline or rate-limited on web: stay calm and show web status cleanly
+      setUpdateState("idle");
     }
-  }, []);
+  }, [appVersion]);
 
   const handleOpenUpdateCenter = useCallback(() => {
     setUpdateCenterOpen(true);
@@ -490,34 +570,40 @@ export default function App() {
   }, [updateState, handleCheckUpdate]);
 
   const handleInstallUpdate = useCallback(async () => {
-    if (!window.__TAURI__?.updater) return;
+    const invoke = window.__TAURI__?.core?.invoke;
+    if (!invoke) return;
     setUpdateState("downloading");
     setDownloadPercent(0);
     setUpdateError("");
+
+    let unlisten: (() => void) | null = null;
     try {
-      const update = await window.__TAURI__.updater.check();
-      if (!update) {
-        setUpdateState("latest");
-        return;
-      }
-      let total = 0;
-      let downloaded = 0;
-      await update.downloadAndInstall((ev) => {
-        if (ev.event === "Started" && ev.data?.contentLength) {
-          total = ev.data.contentLength;
-        } else if (ev.event === "Progress" && ev.data?.chunkLength) {
-          downloaded += ev.data.chunkLength;
-          if (total > 0) {
-            setDownloadPercent(Math.min(99, Math.round((downloaded / total) * 100)));
+      const listen = window.__TAURI__?.event?.listen;
+      if (listen) {
+        unlisten = await listen<TauriUpdateProgress>("updater://progress", (ev) => {
+          const payload = ev?.payload;
+          if (!payload) return;
+          if (payload.finished) {
+            setDownloadPercent(100);
+          } else if (typeof payload.total === "number" && payload.total > 0) {
+            const pct = Math.min(99, Math.max(0, Math.round((payload.downloaded / payload.total) * 100)));
+            setDownloadPercent(pct);
           }
-        } else if (ev.event === "Finished") {
-          setDownloadPercent(100);
-        }
-      });
-      await window.__TAURI__.process?.relaunch();
+        });
+      }
+      await invoke("install_app_update");
+      setDownloadPercent(100);
     } catch (err) {
       setUpdateState("error");
-      setUpdateError(err instanceof Error ? err.message : "更新安装失败");
+      setUpdateError(typeof err === "string" ? err : err instanceof Error ? err.message : "更新安装失败");
+    } finally {
+      if (unlisten) {
+        try {
+          unlisten();
+        } catch {
+          // ignore unlisten failure
+        }
+      }
     }
   }, []);
 
@@ -683,7 +769,7 @@ export default function App() {
             SnapStudio
           </span>
           <span className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md text-[10.5px] font-medium bg-white/80 dark:bg-white/10 text-slate-500 dark:text-slate-400 border border-slate-200/80 dark:border-white/10">
-            光影画框 · v{APP_VERSION}
+            光影画框 · v{appVersion}
           </span>
         </div>
 
@@ -710,7 +796,7 @@ export default function App() {
             type="button"
             onClick={handleOpenUpdateCenter}
             aria-label="打开更新中心"
-            title={updateState === "available" ? `发现新版本 v${availableVersion}，点击打开更新中心` : `更新中心 (v${APP_VERSION})`}
+            title={updateState === "available" ? `发现新版本 v${availableVersion}，点击打开更新中心` : `更新中心 (v${appVersion})`}
             className="relative h-7 px-2 rounded-full flex items-center justify-center gap-1.5 text-slate-600 dark:text-slate-300 hover:bg-white/80 dark:hover:bg-white/10 transition-colors cursor-pointer"
           >
             <CloudDownload className="w-4 h-4" />
@@ -719,7 +805,10 @@ export default function App() {
                 <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                   v{availableVersion}
                 </span>
-                <span className="absolute top-0.5 right-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-[#ECEFF4] dark:ring-[#0B0D12]" />
+                <span
+                  data-testid="update-available-dot"
+                  className="absolute top-0.5 right-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-[#ECEFF4] dark:ring-[#0B0D12]"
+                />
               </>
             )}
           </button>
@@ -733,12 +822,12 @@ export default function App() {
             {darkUi ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
           </button>
 
-          {isTauri && (
+          {isTauri && window.__TAURI__?.window?.getCurrentWindow && (
             <div className="flex items-center ml-1 pl-1.5 border-l border-slate-300/70 dark:border-white/10">
               <button
                 type="button"
                 aria-label="最小化"
-                onClick={() => void window.__TAURI__?.window?.getCurrentWindow().minimize()}
+                onClick={() => void window.__TAURI__?.window?.getCurrentWindow()?.minimize()}
                 className="h-7 w-7 rounded-md flex items-center justify-center text-slate-500 hover:bg-slate-200/80 dark:hover:bg-white/10 cursor-pointer"
               >
                 <Minus className="w-3.5 h-3.5" />
@@ -746,7 +835,7 @@ export default function App() {
               <button
                 type="button"
                 aria-label="最大化"
-                onClick={() => void window.__TAURI__?.window?.getCurrentWindow().toggleMaximize()}
+                onClick={() => void window.__TAURI__?.window?.getCurrentWindow()?.toggleMaximize()}
                 className="h-7 w-7 rounded-md flex items-center justify-center text-slate-500 hover:bg-slate-200/80 dark:hover:bg-white/10 cursor-pointer"
               >
                 <Maximize2 className="w-3 h-3" />
@@ -754,7 +843,7 @@ export default function App() {
               <button
                 type="button"
                 aria-label="关闭窗口"
-                onClick={() => void window.__TAURI__?.window?.getCurrentWindow().close()}
+                onClick={() => void window.__TAURI__?.window?.getCurrentWindow()?.close()}
                 className="h-7 w-7 rounded-md flex items-center justify-center text-slate-500 hover:bg-rose-500 hover:text-white cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
@@ -1422,7 +1511,7 @@ export default function App() {
       <UpdateCenterModal
         open={updateCenterOpen}
         onClose={() => setUpdateCenterOpen(false)}
-        appVersion={APP_VERSION}
+        appVersion={appVersion}
         repoSlug={GITHUB_REPO}
         isTauri={isTauri}
         updateState={updateState}
@@ -1431,6 +1520,7 @@ export default function App() {
         errorMsg={updateError}
         onCheckUpdate={() => void handleCheckUpdate()}
         onInstallUpdate={() => void handleInstallUpdate()}
+        onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
       />
 
       {/* Ctrl+K Command Palette Modal */}

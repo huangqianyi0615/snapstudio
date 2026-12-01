@@ -12,6 +12,41 @@ export interface RenderDimensions {
   height: number;
 }
 
+export interface WrappedLine {
+  text: string;
+  start: number;
+  end: number;
+}
+
+export interface HighlightSegment {
+  start: number;
+  end: number;
+}
+
+export interface MosaicBlock {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  r: number;
+  g: number;
+  b: number;
+}
+
+export interface FittedEyebrow {
+  text: string;
+  fontSize: number;
+  pillW: number;
+  pillH: number;
+}
+
+export interface FittedTextBlock {
+  lines: WrappedLine[];
+  fontSize: number;
+  lineHeight: number;
+  totalHeight: number;
+}
+
 export function clamp(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
 }
@@ -41,6 +76,402 @@ function roundRectPath(
   ctx.arcTo(x, y + h, x, y, rr);
   ctx.arcTo(x, y, x + w, y, rr);
   ctx.closePath();
+}
+
+interface TextToken {
+  text: string;
+  start: number;
+  end: number;
+  isSpace: boolean;
+  isNewline: boolean;
+}
+
+const TRAILING_PUNCT_RE = /^[，。！？、；：）》】”’,.!?;:·•%‰]$/;
+
+function tokenizeMixedText(src: string): TextToken[] {
+  const raw: TextToken[] = [];
+  const re = /(\n)|([ \t]+)|([A-Za-z0-9]+(?:['’._:/+-][A-Za-z0-9]+)*)|([\s\S])/gu;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(src)) !== null) {
+    const tokenText = match[0];
+    const start = match.index;
+    const end = start + tokenText.length;
+    const isNewline = Boolean(match[1]);
+    const isSpace = Boolean(match[2]);
+
+    // Attach closing/trailing punctuation to previous non-space token so lines never start with orphan punctuation
+    if (!isNewline && !isSpace && TRAILING_PUNCT_RE.test(tokenText) && raw.length > 0) {
+      const prev = raw[raw.length - 1];
+      if (!prev.isNewline && !prev.isSpace) {
+        prev.text += tokenText;
+        prev.end = end;
+        continue;
+      }
+    }
+
+    raw.push({ text: tokenText, start, end, isSpace, isNewline });
+  }
+  return raw;
+}
+
+function breakOversizedToken(
+  src: string,
+  start: number,
+  end: number,
+  maxWidth: number,
+  measure: (text: string) => number
+): WrappedLine[] {
+  const lines: WrappedLine[] = [];
+  const chars = Array.from(src.slice(start, end));
+  let lineStart = start;
+  let cursor = start;
+
+  for (const ch of chars) {
+    const nextCursor = cursor + ch.length;
+    const candidate = src.slice(lineStart, nextCursor);
+    if (cursor > lineStart && measure(candidate) > maxWidth) {
+      lines.push({ text: src.slice(lineStart, cursor), start: lineStart, end: cursor });
+      lineStart = cursor;
+    }
+    cursor = nextCursor;
+  }
+
+  if (cursor > lineStart) {
+    lines.push({ text: src.slice(lineStart, cursor), start: lineStart, end: cursor });
+  }
+  return lines;
+}
+
+/**
+ * Wrap mixed CJK & Latin text into lines strictly within `maxWidth`, preserving exact
+ * `[start, end)` indices into the normalized source string for accurate highlight mapping.
+ */
+export function wrapTextWithRanges(
+  text: string,
+  maxWidth: number,
+  measure: (str: string) => number
+): WrappedLine[] {
+  const src = text.replace(/\r\n?/g, "\n");
+  if (!src.trim()) return [];
+  const safeMaxW = Math.max(1, maxWidth);
+  const tokens = tokenizeMixedText(src);
+  const lines: WrappedLine[] = [];
+
+  let lineStart = -1;
+  let lineEnd = -1;
+
+  const flush = () => {
+    if (lineStart !== -1 && lineEnd > lineStart) {
+      lines.push({ text: src.slice(lineStart, lineEnd), start: lineStart, end: lineEnd });
+    }
+    lineStart = -1;
+    lineEnd = -1;
+  };
+
+  for (const tok of tokens) {
+    if (tok.isNewline) {
+      flush();
+      continue;
+    }
+    if (tok.isSpace) {
+      // Spaces only connect tokens on an active line; never start or end a wrapped line
+      continue;
+    }
+
+    if (lineStart === -1) {
+      if (measure(tok.text) <= safeMaxW) {
+        lineStart = tok.start;
+        lineEnd = tok.end;
+      } else {
+        const broken = breakOversizedToken(src, tok.start, tok.end, safeMaxW, measure);
+        if (broken.length > 0) {
+          for (let i = 0; i < broken.length - 1; i++) {
+            lines.push(broken[i]);
+          }
+          const last = broken[broken.length - 1];
+          lineStart = last.start;
+          lineEnd = last.end;
+        }
+      }
+      continue;
+    }
+
+    const candidate = src.slice(lineStart, tok.end);
+    if (measure(candidate) <= safeMaxW) {
+      lineEnd = tok.end;
+    } else {
+      flush();
+      if (measure(tok.text) <= safeMaxW) {
+        lineStart = tok.start;
+        lineEnd = tok.end;
+      } else {
+        const broken = breakOversizedToken(src, tok.start, tok.end, safeMaxW, measure);
+        if (broken.length > 0) {
+          for (let i = 0; i < broken.length - 1; i++) {
+            lines.push(broken[i]);
+          }
+          const last = broken[broken.length - 1];
+          lineStart = last.start;
+          lineEnd = last.end;
+        }
+      }
+    }
+  }
+
+  flush();
+  return lines;
+}
+
+/**
+ * Wrap text into balanced editorial lines (minimizing awkward short orphan final lines
+ * without ever increasing line count or exceeding `maxWidth`).
+ */
+export function wrapBalancedText(
+  text: string,
+  maxWidth: number,
+  maxLinesToBalance: number,
+  measure: (str: string) => number
+): WrappedLine[] {
+  const greedy = wrapTextWithRanges(text, maxWidth, measure);
+  if (text.includes("\n") || greedy.length < 2 || greedy.length > maxLinesToBalance) {
+    return greedy;
+  }
+  const targetLines = greedy.length;
+  let lo = maxWidth * 0.52;
+  let hi = maxWidth;
+  let best = greedy;
+
+  for (let i = 0; i < 7; i++) {
+    const mid = (lo + hi) / 2;
+    const trial = wrapTextWithRanges(text, mid, measure);
+    if (trial.length <= targetLines) {
+      best = trial;
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  return best;
+}
+
+export function truncateTextWithEllipsis(
+  text: string,
+  maxWidth: number,
+  measure: (str: string) => number
+): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  if (measure(trimmed) <= maxWidth) return trimmed;
+  const ellipsis = "…";
+  const chars = Array.from(trimmed);
+  let lo = 0;
+  let hi = chars.length;
+  let best = ellipsis;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = chars.slice(0, mid).join("").trimEnd() + ellipsis;
+    if (measure(candidate) <= maxWidth) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function truncateWrappedLineWithEllipsis(
+  line: WrappedLine,
+  maxWidth: number,
+  measure: (str: string) => number
+): WrappedLine {
+  const ellipsis = "…";
+  const chars = Array.from(line.text);
+  let lo = 0;
+  let hi = chars.length;
+  let bestPrefix = "";
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const prefix = chars.slice(0, mid).join("").trimEnd();
+    if (measure(prefix + ellipsis) <= maxWidth) {
+      bestPrefix = prefix;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return {
+    text: bestPrefix + ellipsis,
+    start: line.start,
+    end: line.start + bestPrefix.length,
+  };
+}
+
+/**
+ * Compute per-line highlight substring ranges for `highlightWord` against `src`.
+ * Accurately highlights keywords even when they span across a line break.
+ */
+export function computeLineHighlightSegments(
+  sourceText: string,
+  lines: WrappedLine[],
+  highlightWord: string
+): HighlightSegment[][] {
+  const src = sourceText.replace(/\r\n?/g, "\n");
+  const cleanHl = highlightWord.trim();
+  if (!cleanHl || lines.length === 0) {
+    return lines.map(() => []);
+  }
+
+  const ranges: Array<{ start: number; end: number }> = [];
+  let searchPos = 0;
+  while (searchPos <= src.length - cleanHl.length) {
+    const idx = src.indexOf(cleanHl, searchPos);
+    if (idx === -1) break;
+    ranges.push({ start: idx, end: idx + cleanHl.length });
+    searchPos = idx + cleanHl.length;
+  }
+
+  // Case-insensitive fallback if exact case did not match and index mapping stays 1:1
+  if (ranges.length === 0) {
+    const lowerSrc = src.toLowerCase();
+    const lowerHl = cleanHl.toLowerCase();
+    if (lowerSrc.length === src.length && lowerHl.length === cleanHl.length) {
+      let pos = 0;
+      while (pos <= lowerSrc.length - lowerHl.length) {
+        const idx = lowerSrc.indexOf(lowerHl, pos);
+        if (idx === -1) break;
+        ranges.push({ start: idx, end: idx + lowerHl.length });
+        pos = idx + lowerHl.length;
+      }
+    }
+  }
+
+  if (ranges.length === 0) {
+    return lines.map(() => []);
+  }
+
+  return lines.map((line) => {
+    const segs: HighlightSegment[] = [];
+    for (const r of ranges) {
+      const segStart = Math.max(r.start, line.start);
+      const segEnd = Math.min(r.end, line.end);
+      if (segStart < segEnd) {
+        const localStart = segStart - line.start;
+        const localEnd = Math.min(line.text.length, segEnd - line.start);
+        if (localStart < localEnd) {
+          segs.push({ start: localStart, end: localEnd });
+        }
+      }
+    }
+    return segs;
+  });
+}
+
+/**
+ * Compute completely opaque mean-color mosaic macroblocks from raw RGBA pixel data.
+ */
+export function computeMosaicBlocks(
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number,
+  blockSize: number
+): MosaicBlock[] {
+  const step = Math.max(1, Math.round(blockSize));
+  const blocks: MosaicBlock[] = [];
+  for (let by = 0; by < height; by += step) {
+    const bh = Math.min(step, height - by);
+    for (let bx = 0; bx < width; bx += step) {
+      const bw = Math.min(step, width - bx);
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
+      const count = bw * bh;
+      for (let py = by; py < by + bh; py++) {
+        let idx = (py * width + bx) * 4;
+        for (let px = 0; px < bw; px++) {
+          rSum += pixels[idx];
+          gSum += pixels[idx + 1];
+          bSum += pixels[idx + 2];
+          idx += 4;
+        }
+      }
+      blocks.push({
+        x: bx,
+        y: by,
+        w: bw,
+        h: bh,
+        r: Math.round(rSum / count),
+        g: Math.round(gSum / count),
+        b: Math.round(bSum / count),
+      });
+    }
+  }
+  return blocks;
+}
+
+function drawMosaicRedaction(
+  ctx: CanvasRenderingContext2D,
+  canvas: HTMLCanvasElement,
+  ax: number,
+  ay: number,
+  aw: number,
+  ah: number,
+  dpr: number,
+  k: number,
+  isDark: boolean
+) {
+  const sx = clamp(Math.floor(ax), 0, Math.max(0, canvas.width - 1));
+  const sy = clamp(Math.floor(ay), 0, Math.max(0, canvas.height - 1));
+  const ex = clamp(Math.ceil(ax + aw), sx + 1, canvas.width);
+  const ey = clamp(Math.ceil(ay + ah), sy + 1, canvas.height);
+  const sw = ex - sx;
+  const sh = ey - sy;
+  if (sw < 2 || sh < 2) return;
+
+  const safeDpr = Math.max(1, dpr);
+  const block = Math.max(Math.ceil(12 * safeDpr), Math.round(14 * safeDpr));
+  const cornerR = Math.min(6 * k, aw * 0.15, ah * 0.22);
+
+  ctx.save();
+  roundRectPath(ctx, ax, ay, aw, ah, cornerR);
+  ctx.clip();
+
+  try {
+    const imgData = ctx.getImageData(sx, sy, sw, sh);
+    const blocks = computeMosaicBlocks(imgData.data, sw, sh, block);
+    for (const blk of blocks) {
+      ctx.fillStyle = `rgb(${blk.r}, ${blk.g}, ${blk.b})`;
+      ctx.fillRect(sx + blk.x, sy + blk.y, blk.w, blk.h);
+    }
+  } catch {
+    // Fallback for cross-origin tainted canvases: true offscreen downscale + nearest-neighbor blit
+    const smallW = Math.max(1, Math.floor(sw / block));
+    const smallH = Math.max(1, Math.floor(sh / block));
+    const off = document.createElement("canvas");
+    off.width = smallW;
+    off.height = smallH;
+    const offCtx = off.getContext("2d");
+    if (offCtx) {
+      offCtx.imageSmoothingEnabled = true;
+      offCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, smallW, smallH);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(off, 0, 0, smallW, smallH, sx, sy, sw, sh);
+      ctx.imageSmoothingEnabled = true;
+    } else {
+      ctx.fillStyle = isDark ? "#1E293B" : "#CBD5E1";
+      ctx.fillRect(sx, sy, sw, sh);
+    }
+  }
+
+  ctx.restore();
+
+  // Restraint hairline outline for refined visual framing without revealing underlying strokes
+  ctx.save();
+  roundRectPath(ctx, ax, ay, aw, ah, cornerR);
+  ctx.strokeStyle = isDark ? "rgba(255, 255, 255, 0.22)" : "rgba(15, 23, 42, 0.14)";
+  ctx.lineWidth = Math.max(1, 1.25 * k);
+  ctx.stroke();
+  ctx.restore();
 }
 
 /** Generate crisp procedural HiDPI product mockups so users see magazine-grade results on frame 1. */
@@ -135,9 +566,9 @@ export function createProceduralSample(sampleId: SampleId, variant: "after" | "b
     ctx.fillText("✓  ALL 3 TARGETS BUILT & SIGNED IN 2m 14s", 328, 482);
     ctx.fillStyle = "#E2E8F0";
     ctx.font = "500 18px ui-monospace, monospace";
-    ctx.fillText("• Windows x64    SnapStudio_0.1.0_x64-setup.exe    3.1 MB", 328, 536);
-    ctx.fillText("• macOS arm64    SnapStudio_0.1.0_aarch64.dmg      4.3 MB", 328, 580);
-    ctx.fillText("• Linux x64      SnapStudio_0.1.0_amd64.deb        4.7 MB", 328, 624);
+    ctx.fillText("• Windows x64    SnapStudio_0.1.4_x64-setup.exe    3.1 MB", 328, 536);
+    ctx.fillText("• macOS arm64    SnapStudio_0.1.4_aarch64.dmg      4.3 MB", 328, 580);
+    ctx.fillText("• Linux x64      SnapStudio_0.1.4_amd64.deb        4.7 MB", 328, 624);
     ctx.fillStyle = "#38BDF8";
     ctx.fillText("→ Auto-updater manifest live at releases/latest/download/latest.json", 328, 682);
     return c;
@@ -392,37 +823,215 @@ function drawBackdrop(ctx: CanvasRenderingContext2D, w: number, h: number, backd
   }
 }
 
-function drawHeadlineWithHighlight(
+function makeEyebrowFont(size: number): string {
+  return `700 ${Math.round(size)}px -apple-system, "PingFang SC", sans-serif`;
+}
+
+function makeHeadlineFont(size: number): string {
+  return `700 ${Math.round(size)}px Georgia, "Songti SC", "PingFang SC", serif`;
+}
+
+function makeSubtitleFont(size: number): string {
+  return `500 ${Math.round(size)}px -apple-system, "PingFang SC", sans-serif`;
+}
+
+function fitEyebrow(
+  ctx: CanvasRenderingContext2D,
+  eyebrow: string,
+  baseSize: number,
+  minSize: number,
+  maxPillW: number,
+  basePadX: number
+): FittedEyebrow {
+  const clean = eyebrow.trim();
+  let fontSize = Math.max(10, Math.round(baseSize));
+  const floorSize = Math.max(10, Math.round(minSize));
+
+  while (fontSize > floorSize) {
+    ctx.font = makeEyebrowFont(fontSize);
+    const padX = basePadX * (fontSize / baseSize);
+    if (ctx.measureText(clean).width + padX <= maxPillW) {
+      break;
+    }
+    fontSize -= 1;
+  }
+
+  ctx.font = makeEyebrowFont(fontSize);
+  const padX = basePadX * (fontSize / baseSize);
+  const maxTextW = Math.max(24, maxPillW - padX);
+  const fittedText = truncateTextWithEllipsis(clean, maxTextW, (s) => ctx.measureText(s).width);
+  const pillW = Math.min(maxPillW, ctx.measureText(fittedText).width + padX);
+  const pillH = Math.round(fontSize * 1.95);
+  return { text: fittedText, fontSize, pillW, pillH };
+}
+
+function fitHeadlineBlock(
   ctx: CanvasRenderingContext2D,
   text: string,
+  baseSize: number,
+  minSize: number,
+  hardMinSize: number,
+  maxWidth: number,
+  preferredMaxLines: number,
+  hardMaxLines: number,
+  maxHeight: number,
+  lineHeightRatio: number
+): FittedTextBlock {
+  const src = text.replace(/\r\n?/g, "\n").trim() || "SnapStudio";
+  const measureAt = (size: number) => {
+    ctx.font = makeHeadlineFont(size);
+    return (s: string) => ctx.measureText(s).width;
+  };
+
+  const tryFit = (startSize: number, floorSize: number, maxLines: number): FittedTextBlock | null => {
+    for (let size = Math.round(startSize); size >= Math.round(floorSize); size -= Math.max(1, Math.round(size * 0.045))) {
+      const measure = measureAt(size);
+      const usableW = Math.max(80, maxWidth - size * 0.36);
+      const lines = wrapBalancedText(src, usableW, maxLines, measure);
+      const lineHeight = size * lineHeightRatio;
+      const totalHeight = lines.length * lineHeight;
+      if (lines.length <= maxLines && totalHeight <= maxHeight) {
+        return { lines, fontSize: size, lineHeight, totalHeight };
+      }
+    }
+    // Check exact floorSize if step jumped past it
+    const size = Math.round(floorSize);
+    const measure = measureAt(size);
+    const usableW = Math.max(80, maxWidth - size * 0.36);
+    const lines = wrapBalancedText(src, usableW, maxLines, measure);
+    const lineHeight = size * lineHeightRatio;
+    const totalHeight = lines.length * lineHeight;
+    if (lines.length <= maxLines && totalHeight <= maxHeight) {
+      return { lines, fontSize: size, lineHeight, totalHeight };
+    }
+    return null;
+  };
+
+  // Pass 1: preferred line budget (e.g. 2 lines on landscape, 3 on 3:4 portrait) down to comfortable minSize
+  const firstPass = tryFit(baseSize, minSize, preferredMaxLines);
+  if (firstPass) return firstPass;
+
+  // Pass 2: allow up to hardMaxLines (3) and shrink further down to hardMinSize
+  const secondPass = tryFit(minSize, hardMinSize, hardMaxLines);
+  if (secondPass) return secondPass;
+
+  // Pass 3: extreme essay fallback — clamp to hardMaxLines with clean ellipsis truncation on the last line
+  const size = Math.max(12, Math.round(hardMinSize));
+  const measure = measureAt(size);
+  const usableW = Math.max(80, maxWidth - size * 0.36);
+  const rawLines = wrapTextWithRanges(src, usableW, measure);
+  const lineHeight = size * lineHeightRatio;
+  const maxFitLines = Math.max(1, Math.min(hardMaxLines, Math.floor(maxHeight / lineHeight)));
+  const clamped = rawLines.slice(0, maxFitLines);
+  if (rawLines.length > maxFitLines && clamped.length > 0) {
+    clamped[clamped.length - 1] = truncateWrappedLineWithEllipsis(
+      clamped[clamped.length - 1],
+      usableW,
+      measure
+    );
+  }
+  return {
+    lines: clamped,
+    fontSize: size,
+    lineHeight,
+    totalHeight: clamped.length * lineHeight,
+  };
+}
+
+function fitSubtitleBlock(
+  ctx: CanvasRenderingContext2D,
+  subtitle: string,
+  baseSize: number,
+  minSize: number,
+  maxWidth: number,
+  maxLines: number,
+  maxHeight: number
+): FittedTextBlock {
+  const src = subtitle.replace(/\r\n?/g, "\n").trim();
+  const lineHeightRatio = 1.38;
+
+  for (let size = Math.round(baseSize); size >= Math.round(minSize); size -= 1) {
+    ctx.font = makeSubtitleFont(size);
+    const measure = (s: string) => ctx.measureText(s).width;
+    const lines = wrapBalancedText(src, maxWidth, maxLines, measure);
+    const lineHeight = size * lineHeightRatio;
+    const totalHeight = lines.length * lineHeight;
+    if (lines.length <= maxLines && totalHeight <= maxHeight) {
+      return { lines, fontSize: size, lineHeight, totalHeight };
+    }
+  }
+
+  const size = Math.max(11, Math.round(minSize));
+  ctx.font = makeSubtitleFont(size);
+  const measure = (s: string) => ctx.measureText(s).width;
+  const rawLines = wrapTextWithRanges(src, maxWidth, measure);
+  const lineHeight = size * lineHeightRatio;
+  const clamped = rawLines.slice(0, maxLines);
+  if (rawLines.length > maxLines && clamped.length > 0) {
+    clamped[clamped.length - 1] = truncateWrappedLineWithEllipsis(
+      clamped[clamped.length - 1],
+      maxWidth,
+      measure
+    );
+  }
+  return {
+    lines: clamped,
+    fontSize: size,
+    lineHeight,
+    totalHeight: clamped.length * lineHeight,
+  };
+}
+
+function drawHeadlineWithHighlight(
+  ctx: CanvasRenderingContext2D,
+  sourceText: string,
   highlight: string,
   highlightFill: string,
   cx: number,
-  y: number,
-  fontSize: number,
+  topY: number,
+  layout: FittedTextBlock,
   textColor: string
 ) {
-  ctx.font = `700 ${fontSize}px Georgia, "Songti SC", "PingFang SC", serif`;
+  const { lines, fontSize, lineHeight } = layout;
+  ctx.font = makeHeadlineFont(fontSize);
   ctx.textBaseline = "middle";
-  const totalW = ctx.measureText(text).width;
-  const startX = cx - totalW / 2;
+  ctx.textAlign = "left";
 
-  const cleanHl = highlight.trim();
-  if (cleanHl && text.includes(cleanHl)) {
-    const idx = text.indexOf(cleanHl);
-    const before = text.slice(0, idx);
-    const beforeW = ctx.measureText(before).width;
-    const hlW = ctx.measureText(cleanHl).width;
-    const padX = fontSize * 0.14;
-    const padY = fontSize * 0.12;
-    roundRectPath(ctx, startX + beforeW - padX, y - fontSize * 0.48 - padY * 0.2, hlW + padX * 2, fontSize * 0.96, fontSize * 0.14);
-    ctx.fillStyle = highlightFill;
-    ctx.fill();
+  const segmentsByLine = computeLineHighlightSegments(sourceText, lines, highlight);
+  const lineLayouts = lines.map((line, idx) => {
+    const lineW = ctx.measureText(line.text).width;
+    const startX = cx - lineW / 2;
+    const centerY = topY + lineHeight * (idx + 0.5);
+    return { line, startX, centerY, segments: segmentsByLine[idx] || [] };
+  });
+
+  // Pass 1: Draw all fluorescent highlight pills underneath glyphs so descenders are never obscured
+  const padX = fontSize * 0.14;
+  const pillH = fontSize * 0.94;
+  const pillR = fontSize * 0.14;
+  ctx.fillStyle = highlightFill;
+  for (const item of lineLayouts) {
+    for (const seg of item.segments) {
+      const beforeW = ctx.measureText(item.line.text.slice(0, seg.start)).width;
+      const hlW = ctx.measureText(item.line.text.slice(seg.start, seg.end)).width;
+      if (hlW <= 0) continue;
+      roundRectPath(
+        ctx,
+        item.startX + beforeW - padX,
+        item.centerY - pillH * 0.5,
+        hlW + padX * 2,
+        pillH,
+        pillR
+      );
+      ctx.fill();
+    }
   }
 
-  ctx.textAlign = "left";
+  // Pass 2: Draw crisp editorial headline glyphs on top
   ctx.fillStyle = textColor;
-  ctx.fillText(text, startX, y);
+  for (const item of lineLayouts) {
+    ctx.fillText(item.line.text, item.startX, item.centerY);
+  }
 }
 
 export function renderStudioCanvas(
@@ -439,60 +1048,108 @@ export function renderStudioCanvas(
     canvas.width = w;
     canvas.height = h;
   }
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) return;
 
   const bp = getBackdropPreset(state.backdropId);
   const k = w / 1600; // proportional scale factor
   const isPortrait = state.aspect === "3:4";
-  const tk = isPortrait ? (w / 1200) * 1.0 : k; // bold magazine typography scale for 3:4 covers
+  const isSquare = state.aspect === "1:1";
+  const tk = isPortrait ? w / 1200 : k; // bold magazine typography scale for 3:4 covers
 
   drawBackdrop(ctx, w, h, state.backdropId);
 
   const pad = state.padding * k * (isPortrait ? 0.95 : 0.9);
-  const headerH = state.showHeader ? (isPortrait ? 310 * tk : 132 * k) : 0;
   const footerH = state.showWatermark ? 44 * k : 0;
 
-  // Editorial Magazine Header (OpenDesign-inspired!)
+  let actualHeaderBottom = 0;
+
+  // Editorial Magazine Header (OpenDesign-inspired, responsive safe wrap + adaptive font shrink)
   if (state.showHeader) {
     const textColor = bp.isDark ? "#F8FAFC" : "#0F172A";
     const subColor = bp.isDark ? "rgba(226,232,240,0.78)" : "rgba(51,65,85,0.82)";
     const hlFill = HIGHLIGHT_COLORS[state.highlightColor]?.fill || "#B7F7B0";
 
-    const topY = isPortrait ? 72 * tk : pad * 0.42;
+    const safePadX = Math.max(isPortrait ? 64 * tk : 72 * k, pad * 0.9);
+    const maxHeaderW = Math.max(160, w - safePadX * 2);
+    const topY = isPortrait ? 64 * tk : isSquare ? 42 * k : Math.max(20 * k, pad * 0.4);
+    let curY = topY;
+
     if (state.eyebrow.trim()) {
+      const fittedEyebrow = fitEyebrow(
+        ctx,
+        state.eyebrow,
+        (isPortrait ? 19 : 15) * tk,
+        (isPortrait ? 13 : 11) * tk,
+        maxHeaderW,
+        (isPortrait ? 36 : 26) * tk
+      );
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.font = `700 ${Math.round((isPortrait ? 19 : 15) * tk)}px -apple-system, sans-serif`;
-      const ew = ctx.measureText(state.eyebrow).width + (isPortrait ? 36 : 26) * tk;
-      const eh = (isPortrait ? 38 : 28) * tk;
-      roundRectPath(ctx, w / 2 - ew / 2, topY, ew, eh, 999);
+      ctx.font = makeEyebrowFont(fittedEyebrow.fontSize);
+      roundRectPath(ctx, w / 2 - fittedEyebrow.pillW / 2, curY, fittedEyebrow.pillW, fittedEyebrow.pillH, 999);
       ctx.fillStyle = bp.isDark ? "rgba(255,255,255,0.12)" : "rgba(255,255,255,0.78)";
       ctx.fill();
       ctx.fillStyle = bp.isDark ? "#E2E8F0" : "#334155";
-      ctx.fillText(state.eyebrow, w / 2, topY + eh / 2 + 0.5 * tk);
+      ctx.fillText(fittedEyebrow.text, w / 2, curY + fittedEyebrow.pillH / 2 + 0.5 * tk);
+      curY += fittedEyebrow.pillH + (isPortrait ? 22 * tk : 14 * k);
     }
 
-    const titleSize = Math.round((isPortrait ? 64 : 44) * tk);
-    const titleY = topY + (state.eyebrow.trim() ? (isPortrait ? 92 : 58) * tk : 34 * tk);
+    const headlineSource = state.headline.replace(/\r\n?/g, "\n").trim() || "SnapStudio";
+    const baseTitleSize = isPortrait ? 64 * tk : isSquare ? 48 * k : 44 * k;
+    const minTitleSize = isPortrait ? 32 * tk : isSquare ? 26 * k : 24 * k;
+    const hardMinTitleSize = isPortrait ? 22 * tk : 18 * k;
+    const preferredMaxLines = isPortrait || isSquare ? 3 : 2;
+    const maxHeadlineH = isPortrait ? 260 * tk : isSquare ? 190 * k : 136 * k;
+
+    const headlineLayout = fitHeadlineBlock(
+      ctx,
+      headlineSource,
+      baseTitleSize,
+      minTitleSize,
+      hardMinTitleSize,
+      maxHeaderW,
+      preferredMaxLines,
+      3,
+      maxHeadlineH,
+      1.26
+    );
+
     drawHeadlineWithHighlight(
       ctx,
-      state.headline || "SnapStudio",
+      headlineSource,
       state.highlightWord,
       bp.isDark ? "rgba(134,239,172,0.28)" : hlFill,
       w / 2,
-      titleY,
-      titleSize,
+      curY,
+      headlineLayout,
       textColor
     );
+    curY += headlineLayout.totalHeight;
 
     if (state.subtitle.trim()) {
+      curY += isPortrait ? 14 * tk : 8 * k;
+      const subLayout = fitSubtitleBlock(
+        ctx,
+        state.subtitle,
+        (isPortrait ? 24 : 19) * tk,
+        (isPortrait ? 15 : 13) * tk,
+        maxHeaderW,
+        2,
+        isPortrait ? 86 * tk : 56 * k
+      );
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.font = `500 ${Math.round((isPortrait ? 24 : 19) * tk)}px -apple-system, "PingFang SC", sans-serif`;
+      ctx.font = makeSubtitleFont(subLayout.fontSize);
       ctx.fillStyle = subColor;
-      ctx.fillText(state.subtitle, w / 2, titleY + titleSize * (isPortrait ? 1.05 : 0.92));
+      subLayout.lines.forEach((line, idx) => {
+        const ly = curY + subLayout.lineHeight * (idx + 0.5);
+        ctx.fillText(line.text, w / 2, ly);
+      });
+      curY += subLayout.totalHeight;
     }
+
+    actualHeaderBottom = curY;
   }
 
   // Compute source image dimensions
@@ -500,8 +1157,15 @@ export function renderStudioCanvas(
   const imgW = (src as HTMLImageElement).naturalWidth || (src as HTMLCanvasElement).width || 1280;
   const imgH = (src as HTMLImageElement).naturalHeight || (src as HTMLCanvasElement).height || 800;
 
+  const headerGap = state.showHeader ? (isPortrait ? 34 * tk : 22 * k) : 0;
+  const topSafe = state.showHeader ? actualHeaderBottom + headerGap : pad * 0.8;
+  const bottomSafe = footerH + pad * 0.8;
+  const stageH = Math.max(200, h - topSafe - bottomSafe);
   const availW = Math.max(200, w - pad * 2) * (state.scale / 100);
-  const availH = Math.max(200, h - pad * 1.6 - headerH - footerH) * (state.scale / 100);
+  const tiltVerticalMargin = state.tilt === "flat" ? 0 : Math.abs(0.034 * availW);
+  const maxCardH = Math.max(160, h - topSafe - footerH - 14 * k - tiltVerticalMargin);
+
+  const availH = Math.min(maxCardH, stageH * (state.scale / 100));
 
   const chromeH = state.frame === "macos" ? 42 * k : state.frame === "browser" ? 50 * k : 0;
   const glassPad = state.frame === "glass" ? 14 * k : 0;
@@ -513,7 +1177,9 @@ export function renderStudioCanvas(
   const boxH = drawH + chromeH + glassPad * 2;
 
   const cx = w / 2;
-  const cy = headerH + (h - headerH - footerH) / 2 + (state.showHeader ? 8 * k : 0);
+  const tiltAllowance = state.tilt === "flat" ? 0 : Math.abs(0.032 * boxW * 0.5);
+  const centeredCy = topSafe + (h - topSafe - bottomSafe) / 2;
+  const cy = Math.max(topSafe + boxH / 2 + tiltAllowance, centeredCy);
   const bx = -boxW / 2;
   const by = -boxH / 2;
   const rad = state.radius * k;
@@ -654,39 +1320,25 @@ export function renderStudioCanvas(
 
   ctx.restore(); // end tilt transform
 
-  // Annotations (Privacy Blur & Spotlight callout boxes in normalized canvas coords)
+  // Annotations (True Pixel-Downsampling Privacy Mosaic & Spotlight callout boxes in normalized canvas coords)
   for (const ann of state.annotations) {
     const ax = ann.x * w;
     const ay = ann.y * h;
     const aw = ann.w * w;
     const ah = ann.h * h;
     if (aw < 6 || ah < 6) continue;
-    ctx.save();
-    roundRectPath(ctx, ax, ay, aw, ah, 10 * k);
     if (ann.kind === "blur") {
-      // Mosaic privacy redaction
-      ctx.fillStyle = "rgba(15, 23, 42, 0.24)";
-      ctx.fill();
-      ctx.clip();
-      const cell = Math.max(8, Math.round(14 * k));
-      for (let yy = ay; yy < ay + ah; yy += cell) {
-        for (let xx = ax; xx < ax + aw; xx += cell) {
-          const shade = ((Math.floor(xx / cell) + Math.floor(yy / cell)) % 2 === 0) ? "rgba(255,255,255,0.34)" : "rgba(15,23,42,0.22)";
-          ctx.fillStyle = shade;
-          ctx.fillRect(xx, yy, cell, cell);
-        }
-      }
-      ctx.strokeStyle = "rgba(255,255,255,0.65)";
-      ctx.lineWidth = 1.5 * k;
-      ctx.stroke();
+      drawMosaicRedaction(ctx, canvas, ax, ay, aw, ah, exportScale, k, bp.isDark);
     } else {
+      ctx.save();
+      roundRectPath(ctx, ax, ay, aw, ah, 10 * k);
       ctx.strokeStyle = "#10B981";
       ctx.lineWidth = 3.5 * k;
       ctx.stroke();
       ctx.fillStyle = "rgba(16, 185, 129, 0.10)";
       ctx.fill();
+      ctx.restore();
     }
-    ctx.restore();
   }
 
   // Subtle Editorial Watermark Footer
